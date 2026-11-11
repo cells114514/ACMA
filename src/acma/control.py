@@ -14,8 +14,9 @@ import uuid
 from acma.input_profile import bind as bind_input, infer as infer_input
 
 ROOT = Path(__file__).resolve().parents[2]
-VM_ID = "00000000-0000-0000-0000-000000000001"
-WORKSPACE = r"C:\Users\guestuser\Desktop\ACMA-P1-Workspace"
+from .vm_binding import current as vm_binding, runtime_path
+VM_ID = vm_binding()['vm_id']
+WORKSPACE = vm_binding()['guest_workspace']
 READ = {"list_apps", "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "get_cursor_position", "health_report", "shell_status"}
 WRITE = {"bring_to_front", "click", "double_click", "right_click", "type_text", "set_value", "press_key", "hotkey", "drag", "scroll", "move_cursor", "launch_app"}
 TERMINAL = {"succeeded", "failed", "unknown", "cancelled", "unverified", "refused", "timed_out", "stopped"}
@@ -159,8 +160,8 @@ def validate(spec):
 
 
 class Store:
-    def __init__(self, directory=ROOT / "runtime" / "p1-control"):
-        self.directory = Path(directory)
+    def __init__(self, directory=None):
+        self.directory = Path(directory or runtime_path('queue'))
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "state.sqlite3"
         with self.db() as db:
@@ -445,7 +446,7 @@ class GuestBackend:
         spec = importlib.util.spec_from_file_location("acma_guest_transport", ROOT / "scripts" / "cua_remote.py")
         self.remote = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.remote)
-        self.config = self.remote.load_connection()
+        self.config = None
 
     def prepare_transport(self):
         from .network import refresh
@@ -454,6 +455,7 @@ class GuestBackend:
         return evidence
 
     def request(self, op, tool=None, arguments=None):
+        if self.config is None:self.prepare_transport()
         reply = self.remote.request(self.config, op, tool, arguments)
         if op == 'command_status' and reply.get('command', {}).get('state') in {'succeeded', 'failed', 'stopped', 'timed_out'}:
             result = reply['command']
@@ -860,15 +862,20 @@ class Worker:
                     with self.store.db() as db:
                         row=db.execute("SELECT value FROM settings WHERE key='guest_transport_generation'").fetchone()
                     generation=row[0] if row else 'initial'
+                    command_path=spec['kind'] in {'command','shell_control'} or spec.get('tool')=='shell_status'
+                    generation=(generation,'command' if command_path else 'desktop')
                     if self.guest_generation!=generation:
-                        try:self.prepare_guest()
+                        try:
+                            if command_path:
+                                if hasattr(self.backend,'prepare_transport'):self.backend.prepare_transport()
+                            else:self.prepare_guest()
                         except Exception as error:
                             self.store.finish(action_id,'refused',{'effect':'refused','dispatched':False,
                                 'error':'客户机连接尚未就绪；宿主VM工具仍可使用：'+str(error),
                                 'retry_action':False,'refusal':{'code':'guest_unavailable_before_dispatch'}})
                             return True
                         self.guest_generation=generation
-                    if self.store.mode()!='running' and spec['kind']!='observe':
+                    if self.store.mode()!='running' and spec['kind']!='observe' and not (self.store.mode()=='unknown' and spec['kind']=='shell_control'):
                         self.store.finish(action_id,'cancelled',{'dispatched':False,'reason':'Control changed during guest handshake'})
                         return True
                 state, result = self.execute(action_id, spec)

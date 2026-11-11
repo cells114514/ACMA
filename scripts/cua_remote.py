@@ -13,10 +13,12 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT/'src') not in sys.path:sys.path.insert(0,str(ROOT/'src'))
-PRIVATE = ROOT / "runtime" / "p1-connection"
+from acma.vm_binding import current as vm_binding
+_binding=vm_binding()
+PRIVATE = Path(_binding['connection_directory'])
 ARTIFACTS = ROOT / "artifacts" / "p1" / "connection"
-VM_ID = "00000000-0000-0000-0000-000000000001"
-ALIAS = "acma-00000000-0000-0000-0000-000000000001"
+VM_ID = _binding['vm_id']
+ALIAS = "acma-"+VM_ID.lower()
 CONTROLLER_OWNS_INPUT = False
 
 
@@ -41,9 +43,9 @@ def load_connection(path: Path = PRIVATE / "connection.json") -> dict:
     config = json.loads(path.read_text(encoding="utf-8-sig"))
     if config.get("status") != "pinned":
         raise ValueError("Guest bootstrap report and SSH host-key pin are required")
-    if config.get("vm_id") != VM_ID or config.get("user") != "guestuser":
+    if config.get("vm_id") != VM_ID or config.get("user") != _binding['guest_user']:
         raise ValueError("Unregistered VM/user")
-    if config.get("computer") != "ACMA-GUEST" or not config.get("user_sid", "").startswith("S-1-5-21-"):
+    if config.get("computer") != _binding['guest_computer'] or not config.get("user_sid", "").startswith("S-1-5-21-"):
         raise ValueError("Guest identity not pinned")
     address = ipaddress.ip_address(config["address"])
     if address.version != 4 or not address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
@@ -158,10 +160,10 @@ def request(config: dict, operation: str, tool: str | None = None, arguments: di
 
 def pin_report(path: Path) -> dict:
     report = json.loads(path.read_text(encoding="utf-8-sig"))
-    if report.get("completed") is not True or report.get("vm_id") != VM_ID or report.get("computer") != "ACMA-GUEST":
+    if report.get("completed") is not True or report.get("vm_id") != VM_ID or report.get("computer") != _binding['guest_computer']:
         raise ValueError("Incomplete or wrong-guest setup report")
     inventory = json.loads((ROOT / "artifacts/p1/cua/vm-inventory.json").read_text(encoding="utf-8-sig"))
-    if inventory["vm"]["Id"].lower() != VM_ID.lower() or inventory["vm"]["Name"] != "ACMA":
+    if inventory["vm"]["Id"].lower() != VM_ID.lower() or inventory["vm"]["Name"] != _binding['vm_name']:
         raise ValueError("Hyper-V inventory binding mismatch")
     observed = {ip for adapter in inventory["network"] for ip in adapter["IPAddresses"]}
     candidates = [ip for ip in report["guest_ipv4"] if ip in observed and ":" not in ip]
@@ -182,7 +184,7 @@ def pin_report(path: Path) -> dict:
     ssh_config = PRIVATE / "ssh_config"
     ssh_config.write_text("# ACMA isolated SSH client configuration\n", encoding="utf-8")
     config = {"status": "pinned", "vm_id": VM_ID, "computer": report["computer"], "user_sid": report["user_sid"],
-              "address": candidates[0], "host_address": report["host_address"], "user": "guestuser", "host_key": host_key,
+              "address": candidates[0], "host_address": report["host_address"], "user": _binding['guest_user'], "host_key": host_key,
               "key": str(PRIVATE / "id_ed25519"), "known_hosts": str(known), "ssh_config": str(ssh_config)}
     destination.write_text(json.dumps(config, indent=2), encoding="utf-8")
     load_connection(destination)

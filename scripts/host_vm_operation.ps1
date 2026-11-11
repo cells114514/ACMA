@@ -2,6 +2,7 @@
 param([Parameter(Mandatory)][string]$RequestPath,[Parameter(Mandatory)][string]$ResultPath)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'host_binding.ps1')
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $r=Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8|ConvertFrom-Json
 $report=[ordered]@{operation_id=$r.operation_id;vm_id=$r.vm_id;tool=$r.tool;state='refused';dispatched=$false;started_at=$r.started_at}
@@ -20,10 +21,10 @@ function Wait-VMState([string]$wanted) {
     throw "Expected $wanted was not observed; no retry or force action."
 }
 try {
-    if($r.vm_id -cne '00000000-0000-0000-0000-000000000001'){throw 'VM identity mismatch'}
+    if($r.vm_id -ine $acmaHostBinding.vm_id){throw 'VM identity mismatch'}
     Import-Module Hyper-V
     $vm=Get-VM -Id $r.vm_id
-    if($vm.Name -cne 'ACMA'){throw 'VM name mismatch'}
+    if($vm.Name -cne $acmaHostBinding.vm_name){throw 'VM name mismatch'}
     $report.before=Read-VMState $vm
     if($r.tool -notin @('vm_status','vm_list_checkpoints')) {
         if([string]$vm.State -notin @('Running','Off','Saved')){throw 'VM is transitioning; observe without sending lifecycle actions.'}

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import json
 import secrets
 import sqlite3
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -106,6 +107,8 @@ class Console:
 
     def submit(self, text, supplement=False, client_id=None, conversation_id=None, target_task_id=None,attachments=None):
         with self.lock:
+            from .vm_binding import status as binding_status
+            if binding_status()['restart_required']:raise ValueError('虚拟机绑定已修改，请重载服务后发送新任务，避免操作旧客户机')
             if conversation_id and conversation_id!=self.history.conversation_id:raise ValueError('历史已经清空，请刷新后提交新任务')
             from .user_images import validate
             attachments=validate(self.history,attachments or [])
@@ -137,6 +140,8 @@ class Console:
 
     def continue_task(self,identifier,version=None,request_id=None):
         with self.lock:
+            from .vm_binding import status as binding_status
+            if binding_status()['restart_required']:raise ValueError('虚拟机绑定已修改，请先重载服务')
             from .event_runtime import uid
             route=self.runtime.route(identifier)
             event=self.runtime.continuation(identifier,version,request_id or uid('continue'))
@@ -460,6 +465,34 @@ def create_app(console=None, start_worker=True):
     def preferences():
         from .console_settings import public_settings
         return public_settings(console.history)
+
+    @app.get('/api/vm/config')
+    def vm_config():
+        from .vm_binding import status
+        return status()
+
+    @app.get('/api/vm/inventory')
+    def vm_inventory():
+        from .vm_binding import inventory,current,ROOT
+        try:return {'vms':[{**r,'connection_directory':current()['connection_directory'] if str(r['id']).upper()==current()['vm_id'].upper() else str(ROOT/'runtime/guests'/str(r['id']).lower()/'connection')} for r in inventory()]}
+        except (ValueError,OSError,subprocess.SubprocessError) as error:raise HTTPException(422,str(error))
+
+    @app.post('/api/vm/config')
+    def save_vm_config(body:dict):
+        from .vm_binding import save,current
+        if set(body)!={'binding','expected_revision'}:raise HTTPException(422,'虚拟机设置请求字段无效')
+        with console.lock:
+            if console.active:raise HTTPException(409,'请在当前任务结束后修改虚拟机绑定')
+            with console.control.db() as db:
+                if db.execute("SELECT 1 FROM actions WHERE state IN ('queued','running','unknown') LIMIT 1").fetchone():raise HTTPException(409,'存在未决动作，先核对原回执再修改虚拟机绑定')
+                if db.execute("SELECT 1 FROM actions WHERE state='succeeded' AND json_extract(spec,'$.background')=1 AND coalesce(json_extract(result,'$.last_shell_state'),'unknown') NOT IN ('succeeded','failed','stopped','timed_out','cancelled','refused') LIMIT 1").fetchone():raise HTTPException(409,'仍有未确认结束的后台Shell，请先查询并停止，再修改虚拟机绑定')
+            from .vm_tools import VMTools
+            if VMTools().pending():raise HTTPException(409,'虚拟机生命周期操作尚未结束')
+            if body.get('binding')!=current():
+                with console.history.db() as db:
+                    if db.execute("SELECT 1 FROM task_routes WHERE generation=? AND state IN ('queued','running','paused_by_user','waiting_event','waiting_continue','needs_review','reporting') LIMIT 1",(console.history.conversation_id,)).fetchone():raise HTTPException(409,'仍有可继续或等待中的任务，请先结束这些任务再更改客户机绑定')
+            try:return save(body.get('binding'),body.get('expected_revision'))
+            except (ValueError,OSError,subprocess.SubprocessError) as error:raise HTTPException(422,str(error))
 
     @app.post('/api/uploads')
     async def upload_image(request:Request):

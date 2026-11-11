@@ -12,6 +12,7 @@ import time
 import uuid
 
 from .control import ROOT, VM_ID, now
+from .vm_binding import runtime_path
 
 READ = {'vm_status', 'vm_list_checkpoints', 'vm_operation_status'}
 MUTATE = {'vm_start', 'vm_shutdown', 'vm_restart', 'vm_save', 'vm_resume',
@@ -44,7 +45,7 @@ def definitions():
 
 class VMTools:
     def __init__(self, directory=None):
-        self.directory=Path(directory or ROOT/'runtime/vm-operations')
+        self.directory=Path(directory or runtime_path('operations'))
         self.directory.mkdir(parents=True,exist_ok=True)
 
     def command(self, request, output):

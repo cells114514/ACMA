@@ -206,6 +206,17 @@ class GuestCommandTests(unittest.TestCase):
         ended=self.call(b,'command_status',{'action_id':action},'2')
         self.assertEqual(ended['state'],'stopped');self.assertTrue(ended['termination']['exit_confirmed'])
 
+    def test_unknown_stop_survives_host_handshake_without_desktop_reads(self):
+        store=Store(self.path/'host-stop');store.set_mode('running');backend=Backend()
+        spec={'vm_id':VM_ID,'kind':'command','script':'wait','command_v2':True,'background':False,'timeout_ms':1000}
+        original=store.submit(spec,'task');store.claim();backend.jobs[original]={'persistent':True,'stopped':False}
+        store.finish(original,'unknown',{'last_shell_state':'running'})
+        store.set_mode('unknown')
+        action=store.submit({'vm_id':VM_ID,'kind':'shell_control','tool':'shell_stop','arguments':{'shell_id':original,'resource_kind':'command'}},'query-task')
+        worker=Worker(store,backend,host_control=True)
+        self.assertTrue(worker.tick());self.assertEqual(store.get(action)['state'],'succeeded')
+        self.assertEqual(backend.calls[0][0],'command_cancel')
+
     def test_background_start_rechecks_task_deadline_after_protocol_probe(self):
         store=AutoStore(self.path/'raw');store.set_mode('running');backend=Backend()
         action=store.submit({'vm_id':VM_ID,'kind':'command','script':'loop','command_v2':True,'background':True,'timeout_ms':0},'task');store.claim()

@@ -1,7 +1,8 @@
 {
-  "notice": "Fictional examples only; do not run deployment until you have bound your own VM.",
   "vm_id": "00000000-0000-0000-0000-000000000001",
-  "computer": "ACMA-GUEST",
-  "user": "guestuser",
-  "guest_workspace": "C:/Users/guestuser/Desktop/ACMA-P1-Workspace"
+  "vm_name": "ExampleVM",
+  "guest_computer": "ACMA-GUEST",
+  "guest_user": "guestuser",
+  "guest_workspace": "C:/ACMA/Workspace",
+  "connection_directory": "C:/ACMA/runtime/connection"
 }

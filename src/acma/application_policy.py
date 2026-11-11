@@ -5,7 +5,8 @@ import re
 import threading
 from pathlib import Path
 
-POLICY_PATH=Path(__file__).resolve().parents[2]/'runtime/p1-control/application-policy.json'
+from .vm_binding import runtime_path
+POLICY_PATH=runtime_path('queue')/'application-policy.json'
 _LOCK=threading.RLock()
 
 

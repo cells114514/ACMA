@@ -145,7 +145,7 @@ try {
             $persistent=$generic -and $commandArgs.persistent -eq $true
             $validTimeout=if($persistent){$commandArgs.timeout_ms -eq 0 -or ($commandArgs.timeout_ms -ge 100 -and $commandArgs.timeout_ms -le 2147483000)}else{$commandArgs.timeout_ms -ge 100 -and $commandArgs.timeout_ms -le 120000}
             if(-not $validTimeout -or $commandArgs.output_limit -lt 256 -or $commandArgs.output_limit -gt 65536){throw 'Invalid guest command budgets'}
-            $workspace='C:\Users\guestuser\Desktop\ACMA-P1-Workspace'
+            $workspace=if($config.guest_workspace){[string]$config.guest_workspace}else{Join-Path $env:USERPROFILE 'Desktop\ACMA-P1-Workspace'}
             $cwd=[IO.Path]::GetFullPath([string]$commandArgs.cwd)
             if($generic){
                 if([string]$commandArgs.cwd -notmatch '^[A-Za-z]:[\\/]'){throw 'Guest absolute drive path required'}

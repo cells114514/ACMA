@@ -3,17 +3,18 @@ param([switch]$BridgeOnly,[switch]$FixtureOnly,[switch]$CommandOnly)
 if(([int]$BridgeOnly.IsPresent+[int]$FixtureOnly.IsPresent+[int]$CommandOnly.IsPresent) -gt 1){throw 'Choose only one deployment mode'}
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'host_binding.ps1')
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Host administrator token required for Copy-VMFile'}
 $created=$false
-$probe=[Threading.Mutex]::new($false,'Local\ACMA-P1-input-00000000-0000-0000-0000-000000000001',[ref]$created)
+$probe=[Threading.Mutex]::new($false,('Local\ACMA-P1-input-'+$acmaHostBinding.vm_id),[ref]$created)
 if(-not $created){$probe.Dispose();throw 'Close the ACMA viewer/worker before upgrading the guest bridge'}
 $record=@{started_at=[DateTimeOffset]::Now.ToString('o');completed=$false;guest_service_restored=$false;purpose='upgrade fixed guest P1 bridge, ordinary command worker and local fixture';files=@()}
 $changed=$false;$service=$null
 try {
     Import-Module Hyper-V
-    $vm=Get-VM -Id '00000000-0000-0000-0000-000000000001'
-    if($vm.Name -cne 'ACMA' -or $vm.State -ne 'Running'){throw 'Fixed VM identity/state mismatch'}
+    $vm=Get-VM -Id $acmaHostBinding.vm_id
+    if($vm.Name -cne $acmaHostBinding.vm_name -or $vm.State -ne 'Running'){throw 'Fixed VM identity/state mismatch'}
     $record.vm_id=[string]$vm.Id
     $service=Get-VMIntegrationService -VM $vm|Where-Object {$_.Id -like '*6C09BB55-D683-4DA0-8931-C9BF705F6480'}
     if(-not $service){throw 'Guest service interface missing'}

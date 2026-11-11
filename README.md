@@ -15,9 +15,9 @@ ACMA 是面向 Windows 宿主机与 Windows 虚拟机的实验性本地 Agent。
 
 ### 公开版本范围
 
-这是经过脱敏的源码快照，不包含开发仓库历史、实际聊天/技能数据库、截图、日志、虚拟机镜像、API Key、SSH密钥或真实客户机绑定。内置用户/设备/地址均为虚构示例。`configs/guest.example.json`是说明示例，**不是自动配置加载入口**。部分早期脚本仍以固定身份校验，部署前必须将示例身份一致替换为自己的已核验VM/账户；原始开发环境的实机记录不代表你的机器已验收。未配置的示例VM不能用于执行。
+这是经过脱敏的源码快照，不包含开发仓库历史、实际聊天/技能数据库、截图、日志、虚拟机镜像、API Key、SSH密钥或真实客户机绑定。内置用户/设备/地址均为虚构示例。打开“设置 → 虚拟机连接”，读取宿主机现有VM列表，填写客户机身份、工作目录及SSH资料目录，校验后保存到本机`configs/guest.local.json`，服务重载后生效。`configs/guest.example.json`提供字段示例，不能将虚构ID当作真实VM使用。SSH桥接与主机密钥固定仍须完成部署，工作目录应与客户机binding.json中的guest_workspace一致并已创建。见[虚拟机设置](VM_SETUP.md)。原始开发环境的实机记录不代表你的机器已验收。
 
-此仓库尚未将Agent反向迁移到独立acma-controller包；内置控制层与公开Controller分开维护。独立Controller当前缺少本工程较新的通用命令/长期Shell及不绑定窗口输入接口，不要混用版本后直接覆盖客户机桥接。
+此仓库尚未将Agent反向迁移到独立acma-controller包；内置控制层与公开Controller分开维护。独立Controller 0.3.0现已提供通用命令/长期Shell和不绑定窗口的输入接口；宿主接口与客户机桥接仍须成套部署，不要混用版本后直接覆盖。
 
 ### 本地界面
 
@@ -62,10 +62,10 @@ ACMA is an experimental local agent for a Windows host and Windows guest VM. It 
 
 Features include event-driven task routing, explicit pause/stop and time budgets, structured observation and screenshots, DeepSeek-compatible models, local history/skill retrieval, versioned skill learning, editable Soul/task profiles, durable guest PowerShell jobs, and separate cache metrics for task and skill-learning calls.
 
-This repository is a **sanitized source snapshot**, not the private engineering Git history. No real API credentials, SSH material, local binding configuration, logs, screenshots, databases, model weights or VM images are included. Device/account/address examples are fictional; binding and deployment require adaptation and independent verification. The example guest JSON is documentation, not a supported automatic binding loader.
+This repository is a **sanitized source snapshot**, not the private engineering Git history. No real API credentials, SSH material, local binding configuration, logs, screenshots, databases, model weights or VM images are included. Device/account/address examples are fictional; binding and deployment require adaptation and independent verification. Use Settings → VM connection to select an existing Hyper-V VM and save the validated binding to local-only configs/guest.local.json. Reload the service to apply it; existing task/resource reconciliation is required before switching. SSH bridge deployment and host-key pinning remain separate prerequisites. See [VM setup](VM_SETUP.md).
 
 Follow the commands above to create the dedicated Python environment, build the web UI, then package the Electron window. The application reuses the project backend; it is not a self-contained VM installer. Closing its window leaves background work running. Generic background jobs accept a complete script and expose status/stop by ID, without interactive stdin/TTY.
 
-The separate [ACMA-controller](https://github.com/cells114514/ACMA-controller) SDK is model-independent and maintained separately; this agent currently retains its built-in controller. Newer guest command/Shell and windowless input capabilities have not yet been ported to that SDK. Never replace guest bridge versions without compatibility checks.
+The separate [ACMA-controller](https://github.com/cells114514/ACMA-controller) SDK is model-independent and maintained separately; this agent currently retains its built-in controller. The independent 0.3.0 SDK now includes generic command/Shell and windowless input capabilities. Never replace guest bridge versions without compatibility checks.
 
 Keep credentials local. Desktop and mock/protocol tests do not guarantee compatibility with every application or constitute live VM acceptance. Respect third-party licenses; Cua Driver is an external dependency. See [publication boundaries](PUBLICATION.md) and [third-party notices](THIRD_PARTY_NOTICES.md).

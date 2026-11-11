@@ -11,7 +11,8 @@ $result.exit_confirmed=$false
 try {
     $request=[IO.File]::ReadAllText((Join-Path $dir 'request.json'),$utf8)|ConvertFrom-Json
     $cwd=[IO.Path]::GetFullPath([string]$request.cwd)
-    $workspace='C:\Users\guestuser\Desktop\ACMA-P1-Workspace'
+    $binding=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'binding.json') -Raw -Encoding UTF8|ConvertFrom-Json
+    $workspace=if($binding.guest_workspace){[string]$binding.guest_workspace}else{Join-Path $env:USERPROFILE 'Desktop\ACMA-P1-Workspace'}
     $generic=$request.command_api_version -eq 2
     if(-not $generic -and $cwd -ine $workspace -and -not $cwd.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Command cwd outside guest workspace'}
     if($cwd -ieq $workspace -or $cwd.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase)){[IO.Directory]::CreateDirectory($cwd)|Out-Null}
