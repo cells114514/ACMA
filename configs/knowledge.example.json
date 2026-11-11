@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "python": "D:/ACMA-memory/venv/Scripts/python.exe",
+  "embedding_dir": "D:/ACMA-memory/models/embedding",
+  "reranker_dir": "D:/ACMA-memory/models/reranker",
+  "database": "D:/ACMA-memory/knowledge.sqlite3",
+  "model_revision": "e5-614241f6+minilm-1427fd65",
+  "owner_id": "local-owner",
+  "profile_id": "default",
+  "model_timeout": 60,
+  "retrieve_candidates": 60,
+  "rerank_candidates": 40,
+  "result_count": 8,
+  "text_budget_chars": 4500
+}

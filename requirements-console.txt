@@ -1,0 +1,8 @@
+# Isolated Web console/runtime. Install into runtime/deepagents/venv only.
+deepagents==0.7.34
+langgraph-checkpoint-sqlite==3.1.3
+langchain-openai==1.7.4
+langchain-deepseek==1.1.1
+fastapi==0.162.0
+uvicorn==0.54.0
+Pillow==12.3.0

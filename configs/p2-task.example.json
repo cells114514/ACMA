@@ -1,0 +1,9 @@
+{
+  "goal": "在本任务的客户机专用目录创建result.txt，内容精确为ACMA P2 中文测试。",
+  "files": ["result.txt"],
+  "window": null,
+  "click_labels": [],
+  "allowed_tools": ["write_text"],
+  "completion": [{"kind":"file_equals","target":"result.txt","equals":"ACMA P2 中文测试"}],
+  "budget": {"actions":20,"model_calls":4,"seconds":300}
+}

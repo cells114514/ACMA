@@ -1,0 +1,4 @@
+[
+  {"type":"act","tool":"write_text","arguments":{"file":"result.txt","text":"ACMA P2 中文测试"},"expect":{"kind":"file_equals","target":"result.txt","equals":"ACMA P2 中文测试"}},
+  {"type":"finish"}
+]

@@ -1,0 +1,4 @@
+# Separate CPU-only environment; do not install in console or system Python.
+onnxruntime==1.31.1
+tokenizers==0.23.3
+numpy==2.5.4

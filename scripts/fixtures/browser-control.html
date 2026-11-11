@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>ACMA Browser Control Test</title>
+<style>body{font:16px system-ui;margin:24px;max-width:900px}h1{font-size:25px}input,button{font:inherit;padding:9px;margin:8px 0}output{display:block;padding:12px;background:#eef4fa}label{display:block}#zone{height:65px;background:#dfeeff;margin:10px 0}#dragrow{display:flex;gap:40px;margin:10px 0}#source,#target{padding:20px;border:2px solid #467;min-width:120px}#scroller{height:120px;overflow:auto;border:2px solid #678}#events{font-size:14px;overflow-wrap:anywhere}</style>
+<h1>ACMA 浏览器控制测试</h1>
+<p>本页仅测试客户机本地的界面控制，不发送网络请求。</p>
+<label for="message">测试文本</label>
+<input id="message" placeholder="输入测试文字" autocomplete="off">
+<button id="apply" type="button">显示测试结果</button>
+<output id="result" aria-live="polite">尚未执行</output>
+<button id="reset" type="button">重置本轮</button>
+<div id="zone" role="button" tabindex="0" aria-label="动作测试区">单击、双击、右键测试区</div>
+<div id="dragrow"><div id="source" role="button" draggable="true" aria-label="拖拽源">拖拽源</div><div id="target" role="button" aria-label="拖放目标">拖放目标</div></div>
+<div id="scroller" role="region" aria-label="滚动测试区"><div style="height:1400px;background:linear-gradient(#eee,#acf)">滚动测试区（内部滚动）</div></div>
+<output id="events" aria-live="polite"></output>
+<section id="p2-upload"><h2>P2文件上传验收</h2>
+<p>通过文件选择按钮读入本地TXT，只在当前页面显示文件名、正文及本轮编号。</p>
+<label for="p2-file">选择P2验收文件</label><input id="p2-file" type="file" accept=".txt,text/plain">
+<output id="p2-upload-result" role="status" aria-live="polite">P2_UPLOAD_NOT_SELECTED</output>
+</section><script src="p2-upload.js"></script>
+<script>
+const $=id=>document.getElementById(id);let state;
+function log(){ $('events').textContent='动作记录：'+JSON.stringify(state); }
+function reset(){state={click:0,double:0,right:0,drop:0,scroll:0,buttons:0,keys:0};$('message').value='';$('result').textContent='尚未执行';$('scroller').scrollTop=0;log();}
+$('reset').onclick=reset;
+$('apply').onclick=()=>{$('result').textContent='已确认：'+$('message').value;};
+$('zone').onclick=()=>{state.click++;log();};$('zone').ondblclick=()=>{state.double++;log();};
+$('zone').oncontextmenu=e=>{e.preventDefault();state.right++;log();};
+$('source').ondragstart=e=>{e.dataTransfer.setData('text/plain','ACMA');};
+$('target').ondragover=e=>e.preventDefault();
+$('target').ondrop=e=>{e.preventDefault();if(e.dataTransfer.getData('text/plain')==='ACMA')state.drop++;state.buttons=0;log();};
+$('source').ondragend=()=>{state.buttons=0;log();};
+$('scroller').onscroll=()=>{state.scroll=$('scroller').scrollTop;log();};
+document.addEventListener('pointerdown',e=>{state.buttons=e.buttons;log();});
+document.addEventListener('pointerup',e=>{state.buttons=e.buttons;log();});
+document.addEventListener('keydown',e=>{state.keys=e.ctrlKey||e.altKey||e.shiftKey?1:0;log();});
+document.addEventListener('keyup',e=>{state.keys=e.ctrlKey||e.altKey||e.shiftKey?1:0;state.selection=$('message').selectionEnd-$('message').selectionStart;state.caret=$('message').selectionEnd;log();});reset();
+</script>
+</html>
