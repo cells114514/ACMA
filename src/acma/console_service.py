@@ -2873,10 +2873,17 @@ class Console:
                 finally:
                     self._lease_token = None
 
-    def command(self, command,target_task_id=None,version=None):
+    def command(self, command,target_task_id=None,version=None,*,run_id=None):
         if self.bridges.ambiguous() and not target_task_id:
             raise ValueError('ambiguous_task: 多个任务正在运行，请显式指定 target_task_id')
-        with self.lock:return self._command(command,target_task_id,version)
+        with self.lock:
+            if command == 'pause' and run_id is not None:
+                if not self.active or self.active.task_id != target_task_id or self.active.run_id != run_id:
+                    raise ValueError('当前执行任务已变化，请刷新后再暂停')
+                route = self.runtime.route(target_task_id)
+                if not route or route['active_run'] != run_id or route['state'] not in ('running', 'reporting'):
+                    raise ValueError('当前任务已离开执行阶段，请刷新后再暂停')
+            return self._command(command,target_task_id,version)
 
     def settings_changed(self,sections):
         sections=sorted(set(sections)&{'thinking','api','appearance','task_budget_seconds'})
@@ -2996,6 +3003,25 @@ def model_loop_view(console):
             'held_seconds': held_seconds}
 
 
+def scheduling_view(console, conversation_id):
+    with console.history.db() as db:
+        handoff = db.execute("""
+            SELECT s.source_goal_id, s.target_goal_id, src.goal AS source_goal,
+                   dst.goal AS target_goal, s.phase, s.settled, s.updated_at,
+                   w.state AS wake_state, r.id AS target_run_id, r.state AS target_run_state
+            FROM orchestration_switches s
+            JOIN task_routes tr ON tr.task_id = s.target_goal_id AND tr.generation = ?
+            JOIN tasks dst ON dst.id = tr.task_id
+            LEFT JOIN tasks src ON src.id = s.source_goal_id
+            LEFT JOIN event_inbox w ON w.id = json_extract(s.settlement, '$.wake.event')
+                 AND w.generation = tr.generation AND w.task_id = tr.task_id
+                 AND w.type = 'task.wake' AND w.source = 'switch'
+            LEFT JOIN task_runs r ON r.event_id = w.id AND r.task_id = tr.task_id
+            ORDER BY s.seq DESC, r.started DESC LIMIT 1
+        """, (conversation_id,)).fetchone()
+    return {'latest_handoff': dict(handoff) if handoff else None}
+
+
 def create_app(console=None, start_worker=True, token=None):
     console = console or Console()
     token = token or secrets.token_urlsafe(32)
@@ -3022,13 +3048,19 @@ def create_app(console=None, start_worker=True, token=None):
     @app.get('/api/state')
     def state():
         from .console_settings import task_budget
+        history = console.history.snapshot()
         runtime=console.runtime.status()
-        return {**console.history.snapshot(),'event_runtime':runtime,'usage':console.history.usage_totals(),'runtime_engine':'deepagents-event-driven-v1','controller':console.control.mode(),
+        with console.lock:
+            active = console.active
+            controller = console.control.mode()
+        remaining = active.remaining() if active else None
+        return {**history,'event_runtime':runtime,'usage':console.history.usage_totals(),'runtime_engine':'deepagents-event-driven-v1','controller':controller,
                 'model_loop':model_loop_view(console),
-                'budget':{'seconds':console.active.budget_seconds if console.active else task_budget(console.history),'remaining_seconds':console.active.remaining() if console.active else None,'expires_at':time.time()+console.active.remaining() if console.active else None},
+                'scheduling':scheduling_view(console, history['conversation_id']),
+                'budget':{'seconds':active.budget_seconds if active else task_budget(console.history),'remaining_seconds':remaining,'expires_at':time.time()+remaining if remaining is not None else None},
                 'continuable_tasks':[r['task_id'] for r in runtime['routes'] if r['recoverable'] and r['state'] in {'waiting_continue','needs_review','waiting_event'}],
                 'worker_ready':console.worker_ready,'worker_error':console.worker_error,
-                'active_task':console.active.task_id if console.active else None,'thinking':console.settings.configuration()}
+                'active_task':active.task_id if active else None,'active_run':active.run_id if active else None,'thinking':console.settings.configuration()}
 
     @app.post('/api/messages')
     def message(body:Message):
@@ -3037,7 +3069,13 @@ def create_app(console=None, start_worker=True, token=None):
 
     @app.post('/api/control/{command}')
     def control(command:str,body:dict|None=None):
-        try: return console.command(command,(body or {}).get('target_task_id'),(body or {}).get('version'))
+        body = body or {}
+        try:
+            if 'run_id' in body:
+                if not isinstance(body['run_id'],str) or not body['run_id']:
+                    raise ValueError('执行轮次无效，请刷新后重试')
+                return console.command(command,body.get('target_task_id'),body.get('version'),run_id=body['run_id'])
+            return console.command(command,body.get('target_task_id'),body.get('version'))
         except ValueError as error: raise HTTPException(409,str(error))
 
     # ---- 受保护验收入口（同一运行实例；沿用本地访问 + acma_console cookie 校验） ----

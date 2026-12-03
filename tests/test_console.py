@@ -445,6 +445,58 @@ class NativeRuntimeTests(unittest.TestCase):
             self.assertEqual(client.get('/api/artifacts/missing').status_code,404)
             self.assertEqual(client.get('/api/state',headers={'host':'evil.example'}).status_code,403)
 
+    def test_workbench_handoff_requires_a_run_from_the_matching_wake(self):
+        from fastapi.testclient import TestClient
+        from acma.console_service import Console,create_app
+        console=Console(self.ledger,Store(self.path/'control'))
+        source=console.submit('核对清单')
+        target=console.submit('核验网页')
+        generation=self.ledger.conversation_id
+        with self.ledger.db() as db:
+            console.runtime._insert(db,'handoff-wake',generation,'task.wake',target,'switch',
+                                    'resume:'+target+':test-switch',{})
+            db.execute("""INSERT INTO orchestration_switches
+                          (switch_id,source_goal_id,target_goal_id,phase,settled,settlement,created_at,updated_at)
+                          VALUES (?,?,?,'switch_committed',1,?,'2026-01-01','2026-01-01')""",
+                       ('test-switch',source,target,json.dumps({'wake':{'event':'handoff-wake'}})))
+        with TestClient(create_app(console,start_worker=False)) as client:
+            def handoff():
+                response=client.get('/api/state')
+                self.assertEqual(response.status_code,200)
+                return response.json()['scheduling']['latest_handoff']
+            pending=handoff()
+            self.assertEqual((pending['source_goal_id'],pending['target_goal_id'],pending['wake_state']),
+                             (source,target,'received'))
+            self.assertIsNone(pending['target_run_id'])
+            # A regular task run for B does not prove that B handled this switch.
+            unrelated=console.runtime.route(target)['event_id']
+            def insert_run(identifier,event):
+                with self.ledger.db() as db:
+                    db.execute("INSERT INTO task_runs(id,task_id,event_id,state,started,budget_seconds) VALUES(?,?,?,'running','2026-01-01',60)",
+                               (identifier,target,event))
+            insert_run('unrelated',unrelated)
+            self.assertIsNone(handoff()['target_run_id'])
+            insert_run('handoff-run','handoff-wake')
+            self.assertEqual(handoff()['target_run_id'],'handoff-run')
+
+    def test_workbench_pause_rejects_a_previous_run_of_the_same_task(self):
+        from fastapi.testclient import TestClient
+        from acma.console_service import Console,create_app
+        bridge=self.bridge()
+        console=Console(self.ledger,bridge.control)
+        bind_bridge(console,bridge)
+        console.active=bridge
+        client=TestClient(create_app(console,start_worker=False,token='test-token'),
+                          cookies={'acma_console':'test-token'})
+        state=client.get('/api/state').json()
+        self.assertEqual(state['active_run'],bridge.run_id)
+        stale=client.post('/api/control/pause',json={'target_task_id':bridge.task_id,'run_id':'old-run'})
+        self.assertEqual(stale.status_code,409)
+        self.assertEqual(bridge.control.mode(),'running')
+        current=client.post('/api/control/pause',json={'target_task_id':bridge.task_id,'run_id':bridge.run_id})
+        self.assertEqual(current.status_code,200,current.text)
+        self.assertEqual(bridge.control.mode(),'pause_requested')
+
     def test_message_retry_is_idempotent_and_stop_invalidates_queued_generation(self):
         from acma.console_service import Console
         console=Console(self.ledger,Store(self.path/'control'));console.worker_ready=True
