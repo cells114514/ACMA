@@ -27,7 +27,10 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_pending_is_pinned_and_recovery_plan_allowed(self):
         b=self.bridge();i=self.unknown(b)
-        self.assertEqual(b.state()['pending_actions'][0]['id'],i)
+        # 2C-B1a2：模型上下文只看到本任务的未决动作；其他任务的未决动作不再注入。
+        self.assertEqual(b.state()['pending_actions'],[])
+        # 但全局安全门仍然生效：存在任何未决动作时不得派发新动作。
+        self.assertEqual(len(pending(b.control)),1)
         self.assertTrue(b.call('plan','create_plan',plan())['accepted'])
         self.assertEqual(b.call('inspect','inspect_pending_actions',{})['pending_actions'][0]['id'],i)
         refused=b.call('write','launch_app',{'name':'notepad.exe'})

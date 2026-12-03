@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import test_console as support
 from acma.knowledge import Knowledge, scrub, terms
+from acma.conversation import ConversationStore
 from acma.console_service import Console,create_app
 from fastapi.testclient import TestClient
 from acma.workflow_graph import build
@@ -95,12 +96,73 @@ class KnowledgeTests(unittest.TestCase):
         self.ledger.clear_history();self.assertEqual(k.status()['sources'],0)
         self.assertEqual(k.recall('不可复活')['hits'],[])
 
-    def test_scope_separation_and_model_failure_are_explicit(self):
+    def test_scope_separation_and_model_failure_degrade_to_keyword(self):
         self.ledger.create_task('scope-isolated');k=self.knowledge();self.ingest(k)
         other=self.knowledge(profile_id='other')
         self.assertEqual(other.recall('scope-isolated')['status'],'index_empty')
         with patch.object(k.models,'rerank',side_effect=RuntimeError('offline')):
-            self.assertEqual(k.recall('scope-isolated')['status'],'model_unavailable')
+            result=k.recall('scope-isolated')
+        self.assertEqual(result['status'],'fallback');self.assertEqual(result['degraded_reason'],'local_model_unavailable')
+        self.assertEqual((result['mode'],result['requested_mode']),('keyword','hybrid'))
+        self.assertTrue(result['hits']);self.assertIn('不证明没有历史',result['instruction'])
+
+    def test_structure_preserving_slices_keep_complete_lines(self):
+        from acma.knowledge import chunks
+        text='\n'.join('第%d行：保存记事本并回读正文，事件 %d'%(i,i) for i in range(60))
+        parts=chunks(text,size=120)
+        self.assertGreater(len(parts),1);self.assertEqual(''.join(parts),text)
+        self.assertTrue(all(len(part)<=120 for part in parts))
+        self.assertTrue(all(part.endswith('\n') for part in parts[:-1]))
+        oversized='x'*300
+        self.assertEqual([len(part) for part in chunks(oversized,size=120)],[120,120,60])
+        self.assertEqual(chunks(''),[''])
+
+    def test_keyword_channel_is_model_free_fts_and_degrades_explicitly(self):
+        task=self.ledger.create_task('中文关键词通道')
+        self.ledger.message(task,'assistant','蓝鹭盘点编号 BL-6928-XQ 已核验。')
+        k=self.knowledge();self.ingest(k)
+        if not k.fts:self.skipTest('SQLite build without FTS5')
+        with patch.object(k.models,'embed',side_effect=RuntimeError('offline')),patch.object(k.models,'rerank',side_effect=RuntimeError('offline')):
+            degraded=k.recall('蓝鹭盘点编号')
+        self.assertEqual(degraded['status'],'fallback');self.assertEqual(degraded['channels']['keyword'],'fts5')
+        self.assertTrue(any('BL-6928-XQ' in hit['text'] for hit in degraded['hits']))
+        with patch.object(k.models,'embed',side_effect=AssertionError('keyword mode must not embed')),patch.object(k.models,'rerank',side_effect=AssertionError('keyword mode must not rerank')):
+            pure=k.recall('蓝鹭盘点编号',mode='keyword')
+        self.assertEqual(pure['status'],'ready');self.assertTrue(pure['hits'])
+
+    def test_index_file_of_another_conversation_is_never_purged_implicitly(self):
+        shared=str(self.path/'shared.sqlite3')
+        first=self.ledger.create_task('第一个对话的任务');self.ledger.message(first,'assistant','第一代内容 KEEP-ME')
+        owner=self.knowledge(database=shared);self.ingest(owner)
+        before=owner.status()
+        other=ConversationStore(self.path/'other-conversation')
+        other_task=other.create_task('另一个对话');other.message(other_task,'assistant','第二代内容')
+        from acma.knowledge import GenerationMismatch
+        intruder=Knowledge(other,{'enabled':True,'database':shared,'owner_id':'owner','profile_id':'default'},FakeModels())
+        self.addCleanup(intruder.close)
+        self.assertEqual(intruder.status()['status'],'generation_mismatch')
+        self.assertEqual(intruder.sync(limit=5)['status'],'generation_mismatch')
+        self.assertEqual(intruder.recall('第一代内容')['status'],'generation_mismatch')
+        self.assertEqual(intruder.read(['x'])['status'],'generation_mismatch')
+        with self.assertRaises(GenerationMismatch):intruder.forget(['x'])
+        self.assertEqual(owner.status()['sources'],before['sources'])
+        hits=owner.recall('第一代内容',mode='keyword')['hits']
+        self.assertTrue(any('KEEP-ME' in hit['text'] for hit in hits))
+        # Only an explicit clear may take ownership of the file.
+        intruder.clear()
+        self.assertNotEqual(intruder.sync(limit=5)['status'],'generation_mismatch')
+        self.assertEqual(owner.status()['status'],'generation_mismatch')
+
+    def test_projection_revision_rebuilds_without_resurrecting_forgotten(self):
+        task=self.ledger.create_task('重建不复活')
+        self.ledger.message(task,'assistant','这一段不应复活 REBUILD-MARK')
+        k=self.knowledge();self.ingest(k)
+        identifier=k.recall('REBUILD-MARK',mode='keyword')['hits'][0]['source_id']
+        k.forget([identifier]);self.ingest(k)
+        with k.db() as db:db.execute("UPDATE meta SET value='raw-text-v1' WHERE scope=? AND key='projection_revision'",(k.scope,))
+        self.ingest(k)
+        self.assertEqual(k.recall('REBUILD-MARK',mode='keyword')['hits'],[])
+        self.assertEqual(k.read([identifier])['missing'],[identifier])
 
     def test_numeric_legacy_timestamps_and_large_output_completeness(self):
         task=self.ledger.create_task('legacy')

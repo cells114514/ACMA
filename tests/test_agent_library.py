@@ -243,7 +243,10 @@ class ExperienceTests(unittest.TestCase):
         lib,task,seq=self.source();skill=lib.get('notepad-save');before=lib.snapshot(task)
         self.ledger.event(task,{'kind':'knowledge_loaded','document_kind':'skill','document_id':skill['id'],'version':1})
         self.ledger.event(task,{'kind':'knowledge_loaded','document_kind':'skill','document_id':skill['id'],'version':1})
-        self.assertEqual(lib.record_success(task),1);self.assertEqual(lib.record_success(task),0)
+        # These reads happen after the actions, so the ledger rule credits nothing;
+        # reuse is counted only through the explicit reuse candidate below.
+        self.assertEqual(lib.record_success(task),0);self.assertEqual(lib.record_success(task),0)
+        self.assertEqual(lib.derive_usage(task)['attributed'],[])
         def run_change(task,seq,changed,version,callback=None):
             class Model:
                 def model_copy(self,update):return self

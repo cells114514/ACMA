@@ -1742,9 +1742,10 @@ class RealStartHarnessTests(unittest.TestCase):
         self.assertEqual(len(switches), 2, switches)
         self.assertTrue(all(s['settled'] for s in switches), switches)
         self.assertEqual(advisory, 0, '耗尽批不应有产品建议')
-        deadline2 = _time.time() + 45
+        deadline2 = _time.monotonic() + 45
         state = runs[-1]['state']
-        while state == 'running' and _time.time() < deadline2:
+        # The budget can be exhausted before the final report is persisted.
+        while state in {'running', 'reporting'} and _time.monotonic() < deadline2:
             _time.sleep(1)
             with history.db() as db:
                 runs = [dict(zip(('id', 'state'), r)) for r in db.execute(
