@@ -1,0 +1,43 @@
+{
+  "revert": {
+    "state_file": "component repair keeps the invalid bytes as binding.invalid-<stamp>-<rand>.json; that is a STATE backup, not a component backup",
+    "staging": "delete network-auto.pending.ps1 (guest administrator)",
+    "component": "requires the previous network-auto.ps1 bytes, which the host does not hold"
+  },
+  "version": "synthetic-fixture",
+  "replacement": {
+    "why_not": "no approved non-interactive entry point in the guest under the observed policy",
+    "prerequisites": "complete backup of the installed network-auto.ps1 plus its hash, task genuinely stopped, atomic replace with independent readback",
+    "implemented": false
+  },
+  "component": "guest_network_auto",
+  "package": "p1-network-auto-update",
+  "delivery": {
+    "states": {
+      "tested": "no",
+      "guest_may_execute": "unknown, not proven; Copy-VMFile is not a policy bypass",
+      "file_deliverable": "yes (Copy-VMFile path)"
+    },
+    "first_round": "staging file only, inert",
+    "channel": "host admin Copy-VMFile (existing repo capability, deploy_p1.ps1:36)",
+    "execution": "no execution part of this package"
+  },
+  "pinned": {
+    "key_marker": "acma-example-controller",
+    "key_fingerprint_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "scope": "staging_only",
+  "payload": {
+    "bytes": 27061,
+    "name": "network-auto.ps1",
+    "sha256": "BF87DC3FD34AD066D58CF54B8E9E7773F1BE3B9380F141869C09FAF3A10545F4"
+  },
+  "target": {
+    "installed_path": "C:\\Program Files\\ACMA\\transport\\network-auto.ps1",
+    "state_file": "C:\\ProgramData\\ACMA-P1\\network-auto\\binding.json",
+    "vm_id": "00000000-0000-0000-0000-000000000001",
+    "staging_path": "C:\\Program Files\\ACMA\\transport\\network-auto.pending.ps1",
+    "state_dir": "C:\\ProgramData\\ACMA-P1\\network-auto",
+    "vm_name": "ExampleVM"
+  }
+}
