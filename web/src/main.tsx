@@ -15,6 +15,7 @@ import './style.css';
 import './workbench.css';
 import {HandoffBar,handoffStatus,type Handoff} from './SchedulingStatus';
 import {clampSize,usePointerDrag} from './workbenchResize';
+import {TaskListScroll} from './TaskListScroll';
 import {api,ConnectionError,coalescedRead} from './api';
 import {effortLabel,plannedLabel,actualLabel,type ReasoningReport} from './reasoning';
 
@@ -309,7 +310,7 @@ function App(){
     <div className="side-heading"><h2>任务列表</h2><button className="icon-button" aria-label="历史记录" aria-expanded={historyOpen} onClick={()=>{setHistoryOpen(!historyOpen);setMatches(null);}}><Clock/></button></div>
     <button className="new-task-button" onClick={startNew}>＋ 新建任务</button>
     {historyOpen&&<form className="search" onSubmit={e=>{e.preventDefault();api('history?query='+encodeURIComponent(query)).then(setMatches).catch(reportError);}}><input aria-label="搜索任务" value={query} onChange={e=>setQuery(e.target.value)}/><button>查找</button></form>}
-    <nav className="task-list" aria-label="选择查看任务">
+    <TaskListScroll>
      {visibleTasks.map(t=>{
       const isActive=t.id===state?.active_task;
       const routeState=taskState(t);
@@ -322,7 +323,7 @@ function App(){
       </button>;
      })}
      {!visibleTasks.length&&<p className="workbench-empty">{historyOpen?'没有匹配任务':'暂无任务'}</p>}
-    </nav>
+    </TaskListScroll>
    </aside>
    <div className="workbench-splitter" role="separator" tabIndex={0}
     aria-label="调整任务列表和计划区域" aria-controls="workbench-tasks workbench-plan"
