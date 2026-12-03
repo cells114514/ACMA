@@ -44,6 +44,26 @@ current_pause.status=resumed表示暂停等待已经结束，旧working_context�
 '''
 
 
+def plan_state_path(task_id):
+    from pathlib import Path
+    """可信 PlanState 文件路径（写侧与 verifier 共用）。
+
+    根取自本模块 `ROOT/runtime/p3`（不接受外部传入路径）。`task_id` 必须是
+    **单一合法组件**：拒绝空值、`.`/`..`、分隔符、盘符，resolve 后必须仍在根内。
+    """
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError('invalid task_id')
+    if task_id in {'.', '..'} or any(ch in task_id for ch in ('/', '\\', ':', '\x00')):
+        raise ValueError('invalid task_id component')
+    if Path(task_id).name != task_id:
+        raise ValueError('invalid task_id component')
+    base = (ROOT / 'runtime' / 'p3').resolve()
+    target = (base / task_id / 'state.json').resolve()
+    if target != base / task_id / 'state.json' or base not in target.parents:
+        raise ValueError('plan state path escapes root')
+    return target
+
+
 class PlannedSession(ModelSession):
     preparation_tool='create_plan'
     preparation_schema=PLAN
@@ -55,7 +75,7 @@ class PlannedSession(ModelSession):
 
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
-        self.plan_state=PlanState(ROOT/'runtime/p3'/self.session/'state.json',self.session)
+        self.plan_state=PlanState(plan_state_path(self.session),self.session)
         self.plan_state.save()
         self.plan_watermark=None;self.completion_review=None;self.review_counter=0
 

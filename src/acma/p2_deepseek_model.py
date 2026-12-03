@@ -122,11 +122,12 @@ def key_path():
     return Path(local) / 'ACMA' / 'secrets' / 'deepseek-api-key.dpapi'
 
 
-def load_api_key():
+def load_api_key(path=None):
     """Environment override, otherwise same-Windows-user DPAPI protected storage."""
-    key = os.environ.get('DEEPSEEK_API_KEY')
+    minimum=8 if path is None else 1
+    key = os.environ.get('DEEPSEEK_API_KEY') if path is None else None
     if key is None:
-        path = key_path()
+        path = Path(path) if path is not None else key_path()
         if not path.is_file():
             raise ValueError('DeepSeek key not configured; run scripts/set_deepseek_key.ps1 on the host')
         if os.name != 'nt':
@@ -156,7 +157,7 @@ def load_api_key():
         except Exception:
             raise ValueError('Cannot decrypt DeepSeek key for this Windows user; configure it again') from None
     key = key.strip()
-    if not 8 <= len(key) <= 512 or any(c.isspace() for c in key) or not key.isascii():
+    if not minimum <= len(key) <= 512 or any(c.isspace() for c in key) or not key.isascii():
         raise ValueError('DeepSeek key is empty or has invalid format')
     return key
 

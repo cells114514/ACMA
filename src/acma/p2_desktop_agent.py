@@ -449,7 +449,69 @@ class DesktopAgent(CapabilityMixin):
             if isinstance(result,dict):result['operation']=dict(self.current_operation)
             self.emit({'kind':'operation_finished','operation':dict(self.current_operation)})
 
+    def _injected_view(self, tool, args, result, identifier):
+        """受控注入：为**同窗目标按钮**产出无 token 视图（外层原始回执已 emit，不改）。"""
+        if tool != 'get_window_state':
+            return None
+        scope = self._injection_scope(tool, args)
+        if not scope:
+            return None
+        if (str(args.get('pid')) != str(scope.get('pid'))
+                or str(args.get('window_id')) != str(scope.get('window_id'))):
+            return None
+        if str(result.get('app_name') or '').casefold() != 'acma-fx-b.exe':
+            return None
+        if str(result.get('window_title') or '') != 'ACMA-NFX-B-68':
+            return None
+        if (str(result.get('pid')) != str(scope.get('pid'))
+                or str(result.get('window_id')) != str(scope.get('window_id'))):
+            return None
+        if result.get('cached') or result.get('fresh') is False:
+            return None
+        elements = [e for e in (result.get('elements') or []) if isinstance(e, dict)]
+        target = [e for e in elements
+                  if str(e.get('role')) == 'Button' and str(e.get('label') or e.get('name') or '').strip() == '点击我'
+                  and e.get('enabled') is True]
+        capture = result.get('capture')
+        if len(target) != 1 or not target[0].get('element_token'):
+            return None
+        if not (target[0].get('frame') and target[0].get('screenshot_frame')) or not capture:
+            return None
+        if str(result.get('capture')) != str(identifier):
+            return None
+        if str((result.get('receipt') or {}).get('action_id') or '') != str(identifier):
+            return None
+        view = {k: v for k, v in result.items() if k != 'elements'}
+        view['elements'] = [{**e, 'element_token': None} if e is target[0] else e for e in elements]
+        view['coordinate_token_injected'] = {
+            'scope': {'batch_id': scope.get('batch_id'), 'task_id': scope.get('task_id'),
+                      'run_id': scope.get('run_id'), 'pid': scope.get('pid'),
+                      'window_id': scope.get('window_id')},
+            'action_id': identifier, 'capture': capture, 'original_had_token': True}
+        self.emit({'kind': 'coordinate_token_injected',
+                   'scope': view['coordinate_token_injected']['scope'],
+                   'action_id': identifier, 'capture': capture,
+                   'original_had_token': True})
+        return view
+
+    def _injection_scope(self, tool, args):
+        """受控注入：返回本批 scope 或 None。默认无回调 → None（零副作用）。"""
+        authority = getattr(self, 'injection_authority', None)
+        if not callable(authority):
+            return None
+        return authority(tool, args)
+
+    def _reject_injected_token_dispatch(self, tool, args):
+        """已授权注入 scope 内的 token 点击必须在派发前拒绝（不转坐标、无 dispatch）。"""
+        if not (args.get('element_token') and tool in {'click', 'double_click', 'right_click'}):
+            return
+        scope = self._injection_scope(tool, args)
+        if not scope:
+            return
+        raise ValueError('coordinate_token_injected_dispatch_refused')
+
     def _perform_call(self, tool, args, deadline):
+        self._reject_injected_token_dispatch(tool, args)
         self.check_action(tool,args)
         extra=self.perform_capability(tool,args,deadline)
         if extra is not NotImplemented:return extra
@@ -626,6 +688,7 @@ class DesktopAgent(CapabilityMixin):
             self.focus={**result,'fresh':True,'pid':args['pid'],'window_id':args['window_id']}
 
     def _call_once(self, tool, args, deadline, *, search_collection=False,scroll_point=None):
+        self._reject_injected_token_dispatch(tool, args)
         self.policy.validate(tool, args)
         if tool=='get_focus_state':
             raise RuntimeError('Disabled command-based focus probe must never be dispatched')
@@ -687,6 +750,15 @@ class DesktopAgent(CapabilityMixin):
         result = row.get('result') or {}
         self.emit({'kind': 'tool_result', 'tool': tool, 'arguments': args, 'action_id': identifier,
                    'state': row['state'], 'seconds': time.monotonic() - started, 'result': result})
+        # 最小结构化回执：只带关联与成功态所需字段（不复制 arguments、不带正文），
+        # 让同一次工具调用在 native 事件里可被精确绑定。
+        receipt = {'action_id': identifier, 'state': row['state'],
+                   'tool': tool, 'pid': args.get('pid'), 'window_id': args.get('window_id')}
+        if args.get('element_token'):
+            receipt['element_token'] = args['element_token']
+        if result.get('readback_source'):
+            receipt['readback_source'] = result['readback_source']
+        result = {**result, 'receipt': receipt}
         if row['state'] not in {'succeeded', 'unverified'}:
             raise ActionResultError(identifier,row['state'],result,tool,args)
         if baseline is not None:
@@ -701,8 +773,12 @@ class DesktopAgent(CapabilityMixin):
         if tool=='get_desktop_state':
             result={**result,'capabilities':{'screenshot':True,'uia_elements':False,'element_geometry':False},'hint':'This result contains no UIA elements. Use list_windows then get_window_state/find_elements for icon labels and geometry; image delivery depends on the model session.'}
         self.policy.accept(tool, args, result)
-        if tool=='get_window_state':self.element_source_state=result
         self.record_capture(identifier,tool,args,result)
+        injected = self._injected_view(tool, args, result, identifier)
+        if injected is not None:
+            if tool == 'get_window_state':
+                self.element_source_state = injected
+            return injected
         if tool=='list_windows':
             import copy
             self.inventory_cache={'app':args['app'].casefold().removesuffix('.exe'),'time':time.monotonic(),'result':copy.deepcopy(result)}

@@ -18,6 +18,29 @@ def task_budget(history):
     return seconds
 
 
+def task_budget_calls(history):
+    """每轮模型调用次数上限（与墙钟分开）。
+
+    None = 只受墙钟约束（默认，保持既有行为）；验收场景显式设成 8，
+    让"总预算 8 次"由执行入口自己停止，而不是靠操作者计数。
+    """
+    calls=history.setting('task_budget_calls',None)
+    if calls is None:
+        return None
+    if type(calls) is not int or not 1<=calls<=10000:
+        raise ValueError('模型调用次数上限须为1–10000之间的整数或留空')
+    return calls
+
+
+def summary_model_enabled(history):
+    """收尾摘要是否再调用一次模型（默认开启）。
+
+    这次调用不计入本轮模型调用预算（它在图执行之后、用另一个模型对象），
+    所以验收场景若要求"总模型请求恰好 8 次"，必须显式关掉它。
+    """
+    return bool(history.setting('summary_model_enabled', True))
+
+
 def public_settings(history):
     try:configured=bool(load_api_key())
     except (ValueError,OSError):configured=False
@@ -26,10 +49,10 @@ def public_settings(history):
             'appearance':{**DEFAULT_APPEARANCE,**history.setting('appearance',{})},'task_budget_seconds':task_budget(history)}
 
 
-def protect_key(value):
+def protect_key(value,path=None):
     if os.name!='nt':raise ValueError('API密钥保存需要Windows DPAPI')
-    if not isinstance(value,str) or not 8<=len(value)<=512 or not value.isascii() or any(c.isspace() for c in value):raise ValueError('API密钥长度或格式无效')
-    if os.environ.get('DEEPSEEK_API_KEY'):raise ValueError('当前使用环境变量中的Key；请先在启动环境修改，避免保存后仍使用旧Key')
+    if not isinstance(value,str) or not (8 if path is None else 1)<=len(value)<=512 or not value.isascii() or any(c.isspace() for c in value):raise ValueError('API密钥长度或格式无效')
+    if path is None and os.environ.get('DEEPSEEK_API_KEY'):raise ValueError('当前使用环境变量中的Key；请先在启动环境修改，避免保存后仍使用旧Key')
     class Blob(ctypes.Structure):
         _fields_=[('size',ctypes.c_uint32),('data',ctypes.c_void_p)]
     raw=value.encode('utf-16-le')
@@ -42,7 +65,7 @@ def protect_key(value):
         raise OSError('Windows未能保护API密钥；未保存')
     try:
         encoded=ctypes.string_at(target.data,target.size).hex()
-        path=key_path();path.parent.mkdir(parents=True,exist_ok=True)
+        path=Path(path) if path is not None else key_path();path.parent.mkdir(parents=True,exist_ok=True)
         temporary=path.with_suffix('.new');temporary.write_text(encoded,encoding='utf-8')
         os.replace(temporary,path)
     finally:

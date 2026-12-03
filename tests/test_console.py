@@ -26,6 +26,16 @@ class LedgerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path=Path(self.temp.name)
         self.ledger=ConversationStore(self.path/'conversation')
+        # Never let a test ledger fall back to the machine config: that path
+        # points at the live index, and a different conversation generation would
+        # purge it. Tests that need retrieval inject their own Knowledge/models.
+        from acma.knowledge import Knowledge
+        self.ledger._knowledge=Knowledge(self.ledger,{'enabled':False,'database':str(self.path/'knowledge-test.sqlite3')})
+
+    def test_test_ledger_never_uses_the_machine_knowledge_database(self):
+        knowledge=self.ledger.knowledge()
+        self.assertFalse(knowledge.enabled)
+        self.assertTrue(Path(knowledge.config['database']).resolve().is_relative_to(self.path.resolve()))
 
     def test_fixed_conversation_separate_tasks_and_restart(self):
         a=self.ledger.create_task('目标A')
@@ -277,7 +287,8 @@ class LedgerTests(unittest.TestCase):
         bridge.expires=time.monotonic()-1
         from acma.deep_agent import BudgetExpired
         with self.assertRaises(BudgetExpired):bridge.check_budget()
-        self.assertEqual(bridge.control.mode(),'pause_requested')
+        # 2C-B1c：预算耗尽只结束本目标这一轮，不再暂停全局控制器。
+        self.assertIn(bridge.control.mode(),{'running','resume_requested'})
         bridge.renew()
         self.assertGreater(bridge.remaining(),299)
         self.assertTrue(bridge.needs_observation)

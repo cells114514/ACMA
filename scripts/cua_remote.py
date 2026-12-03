@@ -25,7 +25,7 @@ CONTROLLER_OWNS_INPUT = False
 def check_input_owner(operation, tool):
     """Legacy probes may read, but may not compete with the unified worker."""
     readonly = {"list_apps", "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "get_cursor_position", "health_report", "get_accessibility_tree", "verify_state", "list_sessions", "get_session"}
-    mutates = operation in {"command_start", "command_cancel", "configure_driver"} or (operation == "cua" and tool not in readonly)
+    mutates = operation in {"command_start", "command_cancel", "configure_driver", "maintenance_start"} or (operation == "cua" and tool not in readonly)
     if not mutates or CONTROLLER_OWNS_INPUT or sys.platform != "win32":
         return
     import ctypes
@@ -90,13 +90,13 @@ def ssh_argv(config: dict) -> list[str]:
         # OpenSSH parses this option as a list of paths after argv decoding.
         # Preserve a username containing spaces as one path in that parser too.
         "-o", f'UserKnownHostsFile="{Path(config["known_hosts"]).as_posix()}"',
-        "-l", "guestuser", config["address"],
+        "-l", config["user"], config["address"],
     ]
 
 
 def request(config: dict, operation: str, tool: str | None = None, arguments: dict | None = None,
             *, health_timeout: float | None = None) -> dict:
-    if operation not in ("health", "cua", "read_test_file", "configure_driver", "command_capabilities", "command_start", "command_status", "command_cancel"):
+    if operation not in ("health", "cua", "read_test_file", "configure_driver", "command_capabilities", "command_start", "command_status", "command_cancel", "maintenance_start"):
         raise ValueError("No local shell or arbitrary transport operation")
     if health_timeout is not None and (operation != 'health' or not 1 <= health_timeout <= 10):
         raise ValueError('Short discovery timeout is only permitted for read-only health')
@@ -118,6 +118,10 @@ def request(config: dict, operation: str, tool: str | None = None, arguments: di
         if not isinstance(arguments, dict):
             raise ValueError("Command arguments required")
         payload["arguments"] = arguments
+    elif operation=='maintenance_start':
+        import re
+        if not isinstance(arguments,dict) or set(arguments)!={'install_id'} or not re.fullmatch('[a-f0-9]{32}',str(arguments['install_id'])):raise ValueError('Fixed installation ID required')
+        payload['install_id']=arguments['install_id']
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     audit = {"request_id": request_id, "vm_id": VM_ID, "operation": operation, "tool": tool,
              "started_at": datetime.now(timezone.utc).isoformat(), "state": "dispatching"}
