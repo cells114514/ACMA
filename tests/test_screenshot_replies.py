@@ -66,7 +66,17 @@ class ScreenshotReplyTests(unittest.TestCase):
         from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration,ChatResult
         with patch('acma.conversation.ROOT',self.path):
-            capture=self.capture();seen=[]
+            seen=[]
+            # 2C-B1a2：available_screenshots 只列本任务截图，
+            # 所以这里先把截图登记在即将执行的任务名下，再让模型引用它。
+            control=Store(self.path/'control');control.set_mode('paused')
+            task=Console(self.ledger,control).submit('显示上次截图')
+            from PIL import Image
+            shot=self.path/'runtime/p1-control/task-shot.png'
+            shot.parent.mkdir(parents=True,exist_ok=True)
+            Image.new('RGB',(40,30),'blue').save(shot)
+            capture=self.ledger.add_artifact(task,None,shot,captured_at='2026-01-01T00:00:00+00:00')
+
             class Model(BaseChatModel):
                 @property
                 def _llm_type(self):return 'screenshot-reply-test'
@@ -78,9 +88,7 @@ class ScreenshotReplyTests(unittest.TestCase):
                     seen.append(messages)
                     message=AIMessage(content='',tool_calls=[{'id':'reply-1','name':'reply_with_screenshots','args':{'text':'这张是之前的蓝色测试截图。','artifact_ids':[capture]}}]) if len(seen)==1 else AIMessage(content='')
                     return ChatResult(generations=[ChatGeneration(message=message)])
-            control=Store(self.path/'control');control.set_mode('paused')
             console=Console(self.ledger,control)
-            task=console.submit('显示上次截图')
             with patch('acma.deep_agent.provider_model',return_value=Model()):console.run_task(task,'显示上次截图')
             self.assertEqual(self.ledger.task(task)['state'],'answered')
             replies=[m for m in self.ledger.task_messages(task) if m['role']=='assistant']

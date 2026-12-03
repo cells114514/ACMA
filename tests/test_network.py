@@ -107,11 +107,12 @@ class NetworkTests(unittest.TestCase):
     def test_discovery_transport_retains_strict_pin_and_identity_checks(self):
         config = {**self.config, 'address': '10.46.171.22', 'ssh_config': 'isolated-config',
                   'key': 'original-private-key', 'known_hosts': 'original-known-hosts',
-                  'computer': 'pinned-computer'}
+                  'computer': 'pinned-computer','user':'configured-guest'}
         args = cua_remote.ssh_argv(config)
         self.assertIn('StrictHostKeyChecking=yes', args)
         self.assertIn('HostKeyAlias=' + cua_remote.ALIAS, args)
         self.assertIn('original-private-key', args)
+        self.assertEqual(args[args.index('-l')+1],'configured-guest')
         self.assertTrue(any('original-known-hosts' in arg for arg in args))
         reply = {**config, 'request_id': 'read-only-test'}
         cua_remote.validate_reply(config, 'read-only-test', reply)

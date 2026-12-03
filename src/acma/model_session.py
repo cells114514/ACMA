@@ -192,16 +192,21 @@ class ModelSession:
         self.emit({'kind':'resume_context','value':self.resume_feedback})
         return self.contract is None
 
-    def _wait_running(self):
+    def _wait_running(self,limit=5.0):
+        """控制器状态判定：暂停/停止立即退出本轮决策，不占用租约空等。"""
+        from .deep_agent import DecisionDeferred
+        deadline=time.monotonic()+limit
         waited=False
         while not self.stop_event.is_set():
             mode=self.store.mode()
             if mode=='running':return waited
-            if mode in {'unknown','stopped','stop_requested'}:raise RuntimeError('控制器未就绪或结果未知；不会自动恢复或重发')
-            if time.monotonic()-self.started>self.seconds:raise RuntimeError('会话时间预算已用完')
+            if mode in {'stopped','stop_requested'}:raise DecisionDeferred('控制器已停止；本轮决策作废','controller_stopped')
+            if mode in {'paused','pause_requested'}:raise DecisionDeferred('控制器暂停；本轮决策作废，保留可恢复状态','controller_paused')
+            if mode=='unknown':raise RuntimeError('控制器未就绪或结果未知；不会自动恢复或重发')
+            if time.monotonic()>deadline:raise DecisionDeferred('等待控制器就绪超时；本轮决策作废','controller_wait_timeout')
             waited=True
             time.sleep(.1)
-        raise RuntimeError('会话已取消')
+        raise DecisionDeferred('会话已取消','cancelled')
 
     def diagnostic_snapshot(self,result,deadline,tool=None,args=None):
         if not getattr(self.model,'vision',False) or not hasattr(self.model,'complete_with_images'):return
@@ -589,7 +594,7 @@ class ModelSession:
             self.emit({'kind':'session_finished','result':self.result,'controller':self.store.mode()})
         return self.result
 
-    def cleanup_execution(self):
+    def cleanup_execution(self, skip_pause=False):
         try:
             if self.agent:
                 for identifier in self.agent.command_jobs:
@@ -598,6 +603,12 @@ class ModelSession:
                         result=self.store.cancel_command(identifier,self.session)
                         self.emit({'kind':'command_cleanup','action_id':identifier,'result':result})
         finally:
-            if self.store.mode() in {'running','resume_requested'}:self.store.control('pause_requested')
-            until=time.monotonic()+12
-            while self.store.mode()=='pause_requested' and time.monotonic()<until:time.sleep(.1)
+            reason='acceptance_handoff_deferred' if skip_pause else None
+            if reason:
+                # 明确的验收交接：保住控制器不暂停，让同批下一个目标获得认领；
+                # 不 resume、不提前放行、不动租约，只是"不主动请求暂停"。
+                self.emit({'kind':'handoff_keeps_controller_running','reason':str(reason)[:80]})
+            else:
+                if self.store.mode() in {'running','resume_requested'}:self.store.control('pause_requested')
+                until=time.monotonic()+12
+                while self.store.mode()=='pause_requested' and time.monotonic()<until:time.sleep(.1)

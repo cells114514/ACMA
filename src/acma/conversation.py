@@ -43,6 +43,8 @@ class ConversationStore:
             for name,kind in [('source_event_seq','INTEGER'),('step_id','TEXT'),('link_kind','TEXT'),('attachments',"TEXT NOT NULL DEFAULT '[]'"),('screenshots',"TEXT NOT NULL DEFAULT '[]'")]:
                 if name not in message_columns:db.execute(f'ALTER TABLE messages ADD COLUMN {name} {kind}')
             db.execute('INSERT OR IGNORE INTO settings VALUES(?,?)', ('conversation_id', str(uuid.uuid4())))
+        from .schema import ensure_schema
+        ensure_schema(self)  # 共享表结构的唯一迁移入口（表创建之后执行）
 
     @contextmanager
     def db(self):
@@ -70,7 +72,8 @@ class ConversationStore:
     def create_task(self, goal, legacy_session=None,attachments=None):
         identifier = 'task-' + uuid.uuid4().hex
         with self.db() as db:
-            db.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO tasks(id,goal,state,created,finished,result,legacy_session) '
+                       'VALUES(?,?,?,?,?,?,?)',
                        (identifier, goal, 'queued', now(), None, None, legacy_session))
         self.message(identifier, 'user', goal,attachments=attachments)
         return identifier
@@ -187,17 +190,20 @@ class ConversationStore:
                 except (OSError,ValueError):continue
         return count
 
-    def artifact(self, identifier):
+    def artifact(self, identifier, task_id=None):
+        """截图路径。带 task_id 时校验归属：其他任务的截图不因 ID 可猜而可读。"""
         with self.db() as db:
             row = db.execute('SELECT * FROM artifacts WHERE id=?', (identifier,)).fetchone()
         if not row:
             raise KeyError(identifier)
+        if task_id is not None and row['task_id'] != task_id:
+            raise ValueError('截图不属于当前任务：' + identifier)
         path = Path(row['path']).resolve()
         if not path.is_relative_to((ROOT / 'runtime' / 'p1-control').resolve()):
             raise ValueError('Capture path escaped controller directory')
         return path
 
-    def screenshot_refs(self, identifiers):
+    def screenshot_refs(self, identifiers, task_id=None):
         if not isinstance(identifiers,list) or not 1<=len(identifiers)<=4 or any(not isinstance(i,str) for i in identifiers) or len(set(identifiers))!=len(identifiers):
             raise ValueError('请选择1到4张不同的已登记截图编号')
         pictures=[]
@@ -209,8 +215,13 @@ class ConversationStore:
             pictures.append({**dict(row),'url':'/api/artifacts/'+identifier})
         return pictures
 
-    def screenshot_catalog(self,limit=12):
-        with self.db() as db:rows=db.execute('SELECT id,task_id,step_id,time,kind FROM artifacts ORDER BY time DESC,rowid DESC LIMIT ?',(limit,)).fetchall()
+    def screenshot_catalog(self,limit=12,task_id=None):
+        """截图目录。task_id 给定时只返回该任务的截图，避免挤占其他任务的目录。"""
+        with self.db() as db:
+            if task_id is None:
+                rows=db.execute('SELECT id,task_id,step_id,time,kind FROM artifacts ORDER BY time DESC,rowid DESC LIMIT ?',(limit,)).fetchall()
+            else:
+                rows=db.execute('SELECT id,task_id,step_id,time,kind FROM artifacts WHERE task_id=? ORDER BY time DESC,rowid DESC LIMIT ?',(task_id,limit)).fetchall()
         return [dict(row) for row in rows]
 
     def tool_begin(self, call_id, task_id, tool, arguments=None):
@@ -259,7 +270,7 @@ class ConversationStore:
                 FROM events WHERE task_id=? AND kind='model_request' ORDER BY seq""",(task_id,)).fetchall()
         return report(task_id,rows,step_id)
 
-    def workflow_graph(self,task_id):
+    def workflow_graph(self,task_id,full=False):
         from .workflow_graph import build
         task=self.task(task_id)
         if not task:raise KeyError(task_id)
@@ -267,7 +278,7 @@ class ConversationStore:
             latest=db.execute('SELECT coalesce(max(seq),0) FROM events WHERE task_id=?',(task_id,)).fetchone()[0]
             artifacts=[dict(r) for r in db.execute('SELECT id,path,step_id,time,kind FROM artifacts WHERE task_id=?',(task_id,))]
             messages=[dict(r) for r in db.execute('SELECT * FROM messages WHERE task_id=? ORDER BY time,rowid',(task_id,))]
-            key=(task_id,latest,len(artifacts),task['state'],len(messages))
+            key=(task_id,latest,len(artifacts),task['state'],len(messages),full)
             cache=dict(getattr(self,'_workflow_cache',{}))
             if key in cache:return cache[key]
             rows=db.execute("SELECT seq,time,kind,data FROM events WHERE task_id=? AND kind IN ('plan_updated','native_tool_result','model_response','planning_requested','agent_feedback') ORDER BY seq",(task_id,)).fetchall()
@@ -278,7 +289,7 @@ class ConversationStore:
             records.append({'seq':row['seq'],'time':row['time'],'kind':row['kind'],'value':value,
                             'step_id':value.get('step_id'),'tool':value.get('tool'),
                             'arguments':arguments.get(value.get('call_id'),{})})
-        result={**build(task,records,artifacts),'event_seq':latest}
+        result={**build(task,records,artifacts,limit=None if full else 180),'event_seq':latest}
         from .message_links import associate
         result=associate(result,messages,records,task)
         if len(cache)>=4:cache.pop(next(iter(cache)))

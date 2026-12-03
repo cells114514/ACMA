@@ -42,7 +42,7 @@ class SkillIndex:
         body=doc['body']
         return [prefix+body[i:i+480] for i in range(0,max(1,len(body)),430)]
 
-    def search(self,query,*,documents=None,app=None,limit=5):
+    def search(self,query,*,documents=None,app=None,limit=5,keyword_only=False):
         if not isinstance(query,str) or not query.strip() or len(query)>2000:raise ValueError('技能检索词应为1–2000字符')
         if type(limit) is not int or not 1<=limit<=8:raise ValueError('技能检索最多返回1–8项')
         if app is not None and (not isinstance(app,str) or not app.strip() or len(app)>100):raise ValueError('应用筛选无效')
@@ -51,6 +51,11 @@ class SkillIndex:
         if app:
             docs=[d for d in docs if app.casefold() in (d['id']+' '+d['name']+' '+d['description']+' '+str(d['metadata'].get('app',''))).casefold()]
         if not docs:return {'status':'ready','hits':[],'eligible_skills':0,'readonly':True,'mode':'empty'}
+        if keyword_only:
+            # Model-free channel for the automatic planning block: no embed/rerank
+            # call, same deterministic term matching the history keyword channel uses.
+            value=self._keyword(query,docs,limit,'keyword_only',started)
+            return {**value,'status':'ready','mode':'keyword'}
         if not self.lock.acquire(timeout=.2):return {'status':'busy','hits':[],'readonly':True,'instruction':'技能索引忙，不代表没有匹配技能。'}
         try:
             try:return self._search(query,docs,limit,started)

@@ -17,7 +17,14 @@ def match_element(expected, check, pid, root):
         # Classic Win32 Edit has a different RawView provider from Cua's UIA
         # provider: Pane + native class Edit represents the same edit surface.
         classic_edit = role == 'Pane' and node.get('class') == 'Edit' and node.get('native_hwnd') == check.get('hit_hwnd') and bool(node.get('native_hwnd'))
-        classic_button=(role=='Pane' and expected.get('role')=='Button' and node.get('class')=='Button'
+        # Native button classes only: classic Win32 "Button" (case-insensitive, exact) or
+        # the WinForms family "WindowsForms10.BUTTON.app.<suffix>" with a non-empty suffix.
+        # Same hwnd + same bounds are still required, so lookalike classes must not pass.
+        class_name=str(node.get('class') or '')
+        button_class=(class_name.strip().casefold()=='button'
+                      or (class_name.startswith('WindowsForms10.BUTTON.app.')
+                          and len(class_name.split('WindowsForms10.BUTTON.app.', 1)[1].strip())>0))
+        classic_button=(role=='Pane' and expected.get('role')=='Button' and button_class
                         and bool(node.get('native_hwnd')) and node.get('native_hwnd')==check.get('hit_hwnd'))
         if role != expected.get('role') and not (expected.get('role') == 'Edit' and classic_edit) and not classic_button:
             continue

@@ -3,9 +3,14 @@ from langchain_deepseek import ChatDeepSeek
 from langchain_core.messages import AIMessage
 from pydantic import Field
 from typing import Any
+from openai import APIError
+import time
+
+from .provider_errors import ProviderRequestError, TRANSPORT_ERRORS
 
 
 class ACMADeepSeek(ChatDeepSeek):
+    acma_options: dict = Field(default_factory=lambda:{'reasoning':'deepseek','vision':True},exclude=True,repr=False)
     acma_budget_guard: Any = Field(default=None,exclude=True,repr=False)
     acma_usage_callback: Any = Field(default=None,exclude=True,repr=False)
     acma_prompt_callback: Any = Field(default=None,exclude=True,repr=False)
@@ -15,7 +20,9 @@ class ACMADeepSeek(ChatDeepSeek):
         if self.acma_budget_guard is not None:
             remaining=self.acma_budget_guard()
             kwargs['timeout']=max(.1,min(float(kwargs.get('timeout',90)),remaining))
-        result=super()._generate(messages,stop=stop,run_manager=run_manager,**kwargs)
+        started_at=time.monotonic()
+        try:result=super()._generate(messages,stop=stop,run_manager=run_manager,**kwargs)
+        except TRANSPORT_ERRORS as error:raise ProviderRequestError.from_error(error,started_at) from None
         if self.acma_usage_callback is not None:
             usage=getattr(result.generations[0].message,'usage_metadata',None) if result.generations else None
             usage=usage or (result.llm_output or {}).get('token_usage')

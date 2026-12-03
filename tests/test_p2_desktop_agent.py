@@ -1,9 +1,70 @@
+import struct
 import sys
+import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from acma.p2_desktop_agent import BrowserSearchPolicy, NotepadPolicy, DesktopAgent, BROWSER, BROWSER_ARGS, tool_definitions
+
+
+class CoordinateInjectionTests(unittest.TestCase):
+    def test_authorized_capture_retains_raw_evidence_and_refuses_token_dispatch(self):
+        target = {'pid': 7124, 'window_id': 2164002}
+        scope = {**target, 'batch_id': 'batch-1', 'task_id': 'task-b', 'run_id': 'run-b'}
+        frame = {'x': 10, 'y': 20, 'w': 60, 'h': 24}
+        button = {'role': 'Button', 'label': '点击我', 'enabled': True,
+                  'element_token': 'original-token', 'frame': frame, 'screenshot_frame': frame}
+
+        class Policy:
+            bounds = {}
+            elements = {}
+
+            def validate(self, tool, arguments):
+                pass
+
+            def accept(self, tool, arguments, result):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory, patch('acma.control.ROOT', Path(directory)):
+            image_path = Path(directory) / 'runtime' / 'p1-control' / 'fixture.png'
+            image_path.parent.mkdir(parents=True)
+            image_path.write_bytes(b'\x89PNG\r\n\x1a\n' + b'\0' * 8 + struct.pack('>II', 640, 480))
+
+            class Dispatcher:
+                def __init__(self):
+                    self.submissions = []
+
+                def submit(self, spec, session):
+                    self.submissions.append(spec)
+                    return 'act-read'
+
+                def wait(self, identifier, deadline):
+                    return {'state': 'succeeded', 'result': {
+                        **target, 'app_name': 'acma-fx-b.exe', 'window_title': 'ACMA-NFX-B-68',
+                        'image_path': str(image_path), 'fresh': True, 'elements': [dict(button)]}}
+
+            events = []
+            dispatcher = Dispatcher()
+            agent = DesktopAgent(None, dispatcher, Policy(), 'test', events.append)
+            agent.injection_authority = lambda _tool, args: (
+                scope if all(args.get(k) == v for k, v in target.items()) else None)
+            result = agent.call('get_window_state', {**target, 'include_screenshot': True}, None)
+            raw = next(event['result'] for event in events if event['kind'] == 'tool_result')
+            self.assertEqual(raw['elements'][0]['element_token'], 'original-token')
+            self.assertFalse(result['elements'][0].get('element_token'))
+            self.assertFalse(agent.element_source_state['elements'][0].get('element_token'))
+            self.assertEqual(result['elements'][0]['screenshot_frame'], frame)
+            self.assertEqual(result['capture'], result['receipt']['action_id'])
+            audit = next(event for event in events if event['kind'] == 'coordinate_token_injected')
+            self.assertEqual(audit['scope'], scope)
+            self.assertEqual(audit['capture'], result['capture'])
+            self.assertIs(audit['original_had_token'], True)
+            self.assertNotIn('original-token', repr(audit))
+            with self.assertRaisesRegex(ValueError, 'coordinate_token_injected_dispatch_refused'):
+                agent.call('click', {**target, 'element_token': 'original-token'}, None)
+            self.assertEqual(len(dispatcher.submissions), 1)
 
 
 class PrimitiveAgentTests(unittest.TestCase):

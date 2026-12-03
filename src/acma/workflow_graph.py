@@ -51,7 +51,8 @@ def build(task,records,artifacts,limit=180):
     canonical=[r for r in records if r['kind']=='native_tool_result' and r.get('tool') not in META]
     legacy=not any(r['kind']=='native_tool_result' for r in records)
     if legacy:canonical=[r for r in records if r['kind']=='agent_feedback' and r.get('tool') not in META]
-    omitted=max(0,len(canonical)-limit);canonical=canonical[-limit:]
+    omitted=max(0,len(canonical)-limit) if limit is not None else 0
+    if limit is not None:canonical=canonical[-limit:]
     selected={r['seq'] for r in canonical}
     event_times={r['seq']:r.get('time') for r in records}
     def node(identifier,kind,title,**data):

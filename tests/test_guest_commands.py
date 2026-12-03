@@ -55,6 +55,18 @@ class GuestCommandTests(unittest.TestCase):
     def call(self,b,name,args,serial='1'):
         return b.call(name+serial,name,args,action_context={'step_id':'observe','step_updates':[],'readback':[]})
 
+    @staticmethod
+    def mark_unknown(b,action_id):
+        """模拟"派发中主机重启"：动作被登记为 unknown。
+
+        不能用 finish(succeeded→unknown) 来造这个夹具：真实终态不允许被降级改写，
+        那样构造出来的是"迟到结果覆盖了已确认结果"，不是"结果未知"。
+        """
+        with b.control.db() as db:
+            db.execute("UPDATE actions SET state='unknown',result=? WHERE id=?",
+                       (json.dumps({'error':'host restart'}),action_id))
+        b.control.set_mode('unknown')
+
     def test_generic_schema_and_parameters_accept_script_but_not_host_cwd(self):
         validate_parameters({'command':'$x=1\n$x','cwd':r'C:\Users\guestuser','env':{'HELLO':'中文'}})
         for args in [{'command':'x','cwd':'relative'},{'command':'x','cwd':r'\\server\share'}, {'command':'x','env':{'A;exit':'x'}},{'command':'x','env':{'A':1}},{'command':'x','env':{'A':'1','a':'2'}},{'command':'x','timeout_seconds':True},{'command':'x','wait_seconds':float('nan')},{'command':'x','output_limit_bytes':True}]:
@@ -191,8 +203,7 @@ class GuestCommandTests(unittest.TestCase):
 
     def test_unknown_normal_command_reconciles_live_receipt_without_resending(self):
         b,backend=self.bridge();first=self.call(b,'run_command',{'command':'read data'});action=first['action_id']
-        b.control.finish(action,'unknown',{'error':'host restart'})
-        b.control.set_mode('unknown')
+        self.mark_unknown(b,action)
         recovered=self.call(b,'command_status',{'action_id':action})
         self.assertEqual(recovered['state'],'succeeded');self.assertEqual(b.control.get(action)['state'],'succeeded')
         self.assertEqual(sum(op=='command_start' for op,_ in backend.calls),1)
@@ -200,7 +211,7 @@ class GuestCommandTests(unittest.TestCase):
     def test_unknown_running_command_can_be_stopped_after_live_probe(self):
         b,backend=self.bridge();first=self.call(b,'run_command',{'command':'wait'});action=first['action_id']
         backend.jobs[action]['persistent']=True # simulate a still-running bounded command
-        b.control.finish(action,'unknown',{'error':'host restart'});b.control.set_mode('unknown')
+        self.mark_unknown(b,action)
         self.assertEqual(self.call(b,'command_status',{'action_id':action})['state'],'running')
         self.assertEqual(self.call(b,'command_cancel',{'action_id':action})['state'],'cancel_requested')
         ended=self.call(b,'command_status',{'action_id':action},'2')

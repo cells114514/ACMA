@@ -3,13 +3,15 @@ import {ReactFlow,ReactFlowProvider,Handle,Position,MarkerType,Controls,applyNod
 import '@xyflow/react/dist/style.css';
 import {api} from './api';
 import {plannedGraph,graphBelongsTo,layoutWorkflow,layoutOverview,defaultExpandedStep,kindLabels,graphStatuses,type Workflow,type GraphItem,type PlannedStep,type GraphFocus} from './workflow';
-import {routeColors,curveStroke,type RouteAppearance} from './route';
+import {curveStroke,type RouteAppearance} from './route';
+import {statusColor,nodePalette,nodeColorKey,parseNodeColors,validNodeColor} from './nodeColors';
+import {makeSvg,screenshotData} from './svgExport';
 
-type FlowNode=Node<GraphItem&Record<string,unknown>&{onExpand?:()=>void},'trace'>;
+type FlowNode=Node<GraphItem&Record<string,unknown>&{onExpand?:()=>void,nodeColor?:string},'trace'>;
 function TraceNode({data,selected}:NodeProps<FlowNode>){
- const color=data.kind==='evidence'?'#50b7a5':data.kind==='decision'?'#b393e5':routeColors[(Math.max(1,data.revision)-1)%routeColors.length];
- return <div className={'trace-node kind-'+data.kind+' state-'+data.status+(selected?' selected':'')} style={{'--trace-color':color} as React.CSSProperties}>
-  <Handle type="target" position={Position.Left}/><Handle id="evidence-in" type="target" position={Position.Top}/><Handle id="feedback-in" type="target" position={Position.Bottom} style={{left:'35%'}}/><div className="trace-node-top"><span>{kindLabels[data.kind]||data.kind}</span><small>{graphStatuses[data.status]||data.status}</small></div>
+ const stateColor=statusColor(data.status),color=validNodeColor(data.nodeColor)?data.nodeColor:stateColor;
+ return <div className={'trace-node kind-'+data.kind+' state-'+data.status+(selected?' selected':'')} style={{'--trace-color':stateColor,'--trace-fill':color} as React.CSSProperties}>
+  <Handle type="target" position={Position.Left}/><Handle id="evidence-in" type="target" position={Position.Top}/><Handle id="feedback-in" type="target" position={Position.Bottom} style={{left:'35%'}}/><div className="trace-node-top"><span>{kindLabels[data.kind]||data.kind}</span><small className="node-state-badge">{graphStatuses[data.status]||data.status}</small></div>
   <strong>{data.title}</strong><p>{data.summary||'等待真实执行记录'}</p>
   {data.step_label&&<div className="trace-context" title={data.step_label}>{data.step_label}{data.attempt_number?' · 尝试 '+data.attempt_number:''}</div>}
   {data.step_stats&&<><div className="trace-step-stats">{data.step_stats.operations} 次操作 · 工具累计 {data.step_stats.seconds.toFixed(1)}s</div><div className="trace-step-result" title={data.step_stats.summary}>{data.step_stats.summary}</div><button className="trace-expand nodrag nopan" onClick={e=>{e.stopPropagation();data.onExpand?.();}}>{data.expanded?'收起步骤':'展开步骤'} {data.expanded?'▴':'▾'}</button></>}
@@ -18,11 +20,27 @@ function TraceNode({data,selected}:NodeProps<FlowNode>){
  </div>;
 }
 const nodeTypes={trace:TraceNode};
-type Props={task:{id:string,goal:string,state:string,milestones:PlannedStep[]}|undefined,eventSeq:number,selected?:string,focus?:GraphFocus|null,appearance:RouteAppearance,onSelect:(node:GraphItem)=>void};
+type Props={task:{id:string,goal:string,state:string,milestones:PlannedStep[]}|undefined,eventSeq:number,selected?:string,focus?:GraphFocus|null,appearance:RouteAppearance,embedScreenshots?:boolean,onSelect:(node:GraphItem)=>void};
 
-function Canvas({task,eventSeq,selected,focus,appearance,onSelect}:Props){
+function Canvas({task,eventSeq,selected,focus,appearance,embedScreenshots=true,onSelect}:Props){
  const [loaded,setLoaded]=useState<Workflow|null>(null),[error,setError]=useState(''),[mode,setMode]=useState<'overview'|'timeline'>('overview'),[follow,setFollow]=useState(true);
  const [manualStep,setManualStep]=useState<string|null|undefined>(undefined);
+ const [colors,setColors]=useState<Record<string,string>>(()=>{try{return parseNodeColors(localStorage.getItem(nodeColorKey(task?.id||'')));}catch{return {};}});
+ const [colorMenu,setColorMenu]=useState(false),[colorNotice,setColorNotice]=useState('');
+ const [exporting,setExporting]=useState(false),[exportMode,setExportMode]=useState('full'),[exportNotice,setExportNotice]=useState('');
+ async function exportSvg(){if(!task||!layout)return;setExporting(true);setExportNotice('');try{
+  const g:Workflow=exportMode==='full'?await api('tasks/'+encodeURIComponent(task.id)+'/graph?full=true'):graph!;
+  if(!graphBelongsTo(g,task.id))throw Error('任务图归属不匹配，导出已取消');
+  if(exportMode==='full'&&g.truncated)throw Error('服务尚不支持完整图导出，请启动新版服务，或选择当前展开视图。');
+  const snapshot=exportMode==='full'?layoutWorkflow(g):{nodes:nodes.map(n=>({...n.data,position:{...n.position},height:Number(n.style?.height)||156})),edges:layout.edges,auxiliaryEdges:layout.auxiliaryEdges.filter(e=>selected&&(e.source===selected||e.target===selected))};
+  const images=embedScreenshots?await screenshotData(snapshot.nodes.flatMap(n=>n.artifact_ids)):{};
+  const svg=makeSvg({title:task.goal,nodes:snapshot.nodes,edges:[...snapshot.edges,...snapshot.auxiliaryEdges],colors,images,embed:embedScreenshots,lineColor:appearance.route_color==='auto'?'#738399':appearance.route_color,lineWidth:appearance.route_width,lineStyle:appearance.route_style});
+  const url=URL.createObjectURL(new Blob([svg],{type:'image/svg+xml;charset=utf-8'})),link=document.createElement('a');link.href=url;link.download='ACMA-'+task.id+'-'+(exportMode==='full'?'完整流程':'当前视图')+'.svg';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);setExportNotice('SVG已生成，截图'+(embedScreenshots?'已嵌入':'未嵌入')+'。运行中任务导出的是本次读取时的记录。');
+ }catch(e){setExportNotice(e instanceof Error?e.message:String(e));}finally{setExporting(false);}}
+ function paint(color?:string){if(!selected||!task||color!==undefined&&!validNodeColor(color))return;
+  const next={...colors};if(color)next[selected]=color;else delete next[selected];setColors(next);
+  try{localStorage.setItem(nodeColorKey(task.id),JSON.stringify(next));setColorNotice('');}catch{setColorNotice('本次染色已显示，但本机存储不可用，刷新后可能丢失。');}
+ }
  const instance=useRef<ReactFlowInstance<FlowNode>|null>(null),initial=useRef(false),previousCount=useRef(0);
  const positions=useRef<Record<string,{x:number,y:number}>>({});
  const [dragging,setDragging]=useState(false),[layoutVersion,setLayoutVersion]=useState(0);
@@ -45,8 +63,8 @@ function Canvas({task,eventSeq,selected,focus,appearance,onSelect}:Props){
  const stroke=curveStroke(appearance);
  useEffect(()=>{if(dragging)return;setNodes(previous=>{const byId=new Map(previous.map(n=>[n.id,n]));return layout?.nodes.map(n=>({
   ...byId.get(n.id),id:n.id,type:'trace' as const,position:positions.current[scope+n.id]||n.position,
-  data:{...n,onExpand:n.kind==='milestone'?()=>{setFollow(false);const id=expandedStep===n.id?null:n.id;pendingExpand.current=id||'goal';setManualStep(id);}:undefined},selected:selected===n.id||focusIds.has(n.id),style:{width:286,height:n.height},dragging:false,
- }))||[];});},[layout,selected,scope,expandedStep,dragging,layoutVersion,setNodes,focusIds]);
+  data:{...n,nodeColor:colors[n.id],onExpand:n.kind==='milestone'?()=>{setFollow(false);const id=expandedStep===n.id?null:n.id;pendingExpand.current=id||'goal';setManualStep(id);}:undefined},selected:selected===n.id||focusIds.has(n.id),style:{width:286,height:n.height},dragging:false,
+ }))||[];});},[layout,selected,scope,expandedStep,dragging,layoutVersion,setNodes,focusIds,colors]);
  const changeNodes=useCallback((changes:NodeChange<FlowNode>[])=>{
   for(const c of changes)if(c.type==='position'&&c.position)positions.current[scope+c.id]=c.position;
   setNodes(previous=>applyNodeChanges(changes,previous));
@@ -81,6 +99,8 @@ function Canvas({task,eventSeq,selected,focus,appearance,onSelect}:Props){
  if(!task)return <div className="empty">发送一个目标，规划节点将在这里展开</div>;
  return <div className="workflow-map"><div className="workflow-caption"><div><h2>{task.goal}</h2><small>{mode==='overview'?'上方：步骤依赖总览 · 下方：单步骤时间过程 · 证据附于操作右侧':'完整时间线 · 向右按真实事件先后排列'}</small></div><span className="pill">{graphStatuses[task.state]||task.state}</span></div>
   <div className="workflow-tools"><button onClick={()=>{setFollow(false);setMode(mode==='overview'?'timeline':'overview');}}>{mode==='overview'?'完整时间线':'步骤总览'}</button>{mode==='overview'&&<button onClick={()=>{setFollow(false);setManualStep(expandedStep?null:undefined);}}>{expandedStep?'折叠全部步骤':'展开当前步骤'}</button>}<button onClick={()=>instance.current?.fitView({padding:.18,duration:250})}>总览</button><button onClick={()=>{positions.current={};setLayoutVersion(v=>v+1);}}>恢复排版</button><button onClick={()=>{setFollow(true);const active=[...nodes].reverse().find(n=>n.data.kind==='finish'||['action','observation'].includes(n.data.kind));center(active?.id||'goal');}}>定位进度</button><label><input type="checkbox" checked={follow} onChange={e=>setFollow(e.target.checked)}/>跟随执行</label>{relatedNodes.length>0&&<button onClick={()=>{const i=(focusIndex+1)%relatedNodes.length;setFocusIndex(i);appliedFocus.current=null;}}>关联节点 {Math.min(focusIndex+1,relatedNodes.length)}/{relatedNodes.length} ↗</button>}</div>
+  <div className="node-color-control"><button disabled={!selected} onClick={()=>setColorMenu(v=>!v)}>节点染色</button>{colorMenu&&<div className="node-color-menu"><strong>{nodes.find(n=>n.id===selected)?.data.title||'请选择一个节点'}</strong><p>绿色、红色和黄色用于正常／错误／未验证；染色不改变节点状态。</p><div role="group" aria-label="自定义节点颜色">{nodePalette.map(p=><button key={p.color} disabled={!selected} aria-label={p.name} aria-pressed={!!selected&&colors[selected]===p.color} title={p.name} style={{background:p.color}} onClick={()=>paint(p.color)}>{p.name}</button>)}</div><button disabled={!selected||!colors[selected]} onClick={()=>paint()}>恢复状态颜色</button><small>颜色仅保存在本机当前客户端，按任务独立记录。</small>{colorNotice&&<p role="status">{colorNotice}</p>}</div>}</div>
+  <div className="graph-export-control"><select aria-label="SVG导出范围" value={exportMode} disabled={exporting} onChange={e=>setExportMode(e.target.value)}><option value="full">完整流程</option><option value="view">当前展开视图</option></select><button disabled={exporting||!layout?.nodes.length} onClick={exportSvg}>{exporting?'正在导出…':'导出 SVG'}</button>{exportNotice&&<p role="status">{exportNotice}</p>}</div>
   <div className="workflow-canvas"><ReactFlow<FlowNode> nodes={nodes} edges={edges} nodeTypes={nodeTypes} onInit={value=>{instance.current=value;const first=nodes[0];if(first){value.setCenter(first.position.x+143,260,{zoom:.88});initial.current=true;}}}
     onNodeClick={(_,n)=>onSelect(n.data)} onNodeDragStart={()=>{setDragging(true);setFollow(false);}} onNodeDragStop={()=>setDragging(false)}
     onNodesChange={changeNodes}

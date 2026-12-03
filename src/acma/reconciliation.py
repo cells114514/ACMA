@@ -2,9 +2,13 @@
 import json
 
 
-def pending(store):
+def pending(store, task_id=None):
+    """未决动作。task_id 给定时只返回该任务的；默认全局，供安全对账使用。"""
     with store.db() as db:
-        rows=db.execute("SELECT id,task_id,state,submitted,started,finished,spec,result FROM actions WHERE state IN ('queued','running','unknown') ORDER BY submitted").fetchall()
+        if task_id is None:
+            rows=db.execute("SELECT id,task_id,state,submitted,started,finished,spec,result FROM actions WHERE state IN ('queued','running','unknown') ORDER BY submitted").fetchall()
+        else:
+            rows=db.execute("SELECT id,task_id,state,submitted,started,finished,spec,result FROM actions WHERE state IN ('queued','running','unknown') AND task_id=? ORDER BY submitted",(task_id,)).fetchall()
     result=[]
     for row in rows:
         item=dict(row);spec=json.loads(item.pop('spec'));value=json.loads(item.pop('result') or '{}')

@@ -6,6 +6,7 @@ import gzip
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -172,7 +173,11 @@ class Store:
             CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,
               submitted TEXT NOT NULL,started TEXT,finished TEXT,state TEXT NOT NULL,spec TEXT NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,time TEXT,kind TEXT,detail TEXT);
-            CREATE TABLE IF NOT EXISTS command_cancellations(action_id TEXT PRIMARY KEY,requested TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS action_barriers(
+  goal_id TEXT PRIMARY KEY, reason TEXT NOT NULL, created TEXT NOT NULL, switch_id TEXT);
+CREATE TABLE IF NOT EXISTS action_barriers(
+  goal_id TEXT PRIMARY KEY, reason TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS command_cancellations(action_id TEXT PRIMARY KEY,requested TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS task_deadlines(task_id TEXT PRIMARY KEY,expires REAL NOT NULL);
             """)
             from .action_identity import initialize
@@ -236,7 +241,78 @@ class Store:
                            (now(), "resume_failed", str(detail)[:2000]))
             return bool(changed)
 
-    def submit(self, spec, task_id=None):
+    def _ensure_barrier_schema(self):
+        """屏障列迁移统一走 schema 入口（旧库补齐 switch_id）。"""
+        try:
+            from .schema import ensure_store_schema
+            ensure_store_schema(self)
+        except Exception:
+            pass
+
+    def set_barrier(self, goal_id, reason, switch_id=None):
+        self._ensure_barrier_schema()
+        """为某个目标建立动作屏障：在切换等临界区内阻止其提交新动作。"""
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO action_barriers(goal_id,reason,created,switch_id) '
+                       'VALUES(?,?,?,?)', (goal_id, reason, now(), switch_id))
+            db.execute('INSERT INTO events(time,kind,detail) VALUES(?,?,?)',
+                       (now(), 'action_barrier_set', json.dumps({'goal_id': goal_id, 'reason': reason})))
+
+    def clear_barrier(self, goal_id, switch_id=None):
+        """解除屏障。
+
+        带 switch_id 时**只**清属于自己的那一条：切换的收尾是延迟执行的，
+        旧切换的 finalize/abort 迟到时，目标上可能已经立了新屏障。
+        按 goal_id 无条件删除会把新屏障一起删掉，等于替一次还没收尾的切换开路。
+        """
+        with self.db() as db:
+            if switch_id is None:
+                return db.execute('DELETE FROM action_barriers WHERE goal_id=?',
+                                  (goal_id,)).rowcount
+            return db.execute('DELETE FROM action_barriers WHERE goal_id=? AND switch_id=?',
+                              (goal_id, switch_id)).rowcount
+
+    def clear_barrier_for_switch(self, goal_id, switch_id):
+        """按 switch_id 条件清理，并区分四种结果，供收尾逻辑判定是否还要重试。"""
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT switch_id,reason FROM action_barriers WHERE goal_id=?',
+                             (goal_id,)).fetchone()
+            if row is None:
+                db.execute('COMMIT')
+                return {'result': 'absent', 'cleared': False}
+            if row['switch_id'] == switch_id:
+                db.execute('DELETE FROM action_barriers WHERE goal_id=? AND switch_id=?',
+                           (goal_id, switch_id))
+                db.execute('INSERT INTO events(time,kind,detail) VALUES(?,?,?)',
+                           (now(), 'action_barrier_cleared',
+                            json.dumps({'goal_id': goal_id, 'switch_id': switch_id})))
+                db.execute('COMMIT')
+                return {'result': 'cleared', 'cleared': True, 'reason': row['reason']}
+            if not row['switch_id']:
+                db.execute('COMMIT')
+                return {'result': 'legacy', 'cleared': False, 'reason': row['reason'],
+                        'note': '没有 switch_id 的旧屏障：无法证明属于本次切换，保留'}
+            db.execute('COMMIT')
+            return {'result': 'superseded', 'cleared': False,
+                    'held_by': row['switch_id'], 'reason': row['reason']}
+
+    def barrier(self, goal_id):
+        self._ensure_barrier_schema()
+        with self.db() as db:
+            row = db.execute('SELECT reason,created,switch_id FROM action_barriers WHERE goal_id=?',
+                             (goal_id,)).fetchone()
+        return dict(row) if row else None
+
+    def barriers(self):
+        with self.db() as db:
+            return [dict(r) for r in db.execute(
+                'SELECT goal_id,reason,created,switch_id FROM action_barriers ORDER BY created')]
+
+
+    resume_guard = None
+
+    def submit(self, spec, task_id=None, execution=None):
         import copy
         spec=copy.deepcopy(spec)
         identity=spec.pop('_acma_identity',None)
@@ -251,6 +327,20 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             from .action_identity import validate as validate_identity
             validate_identity(db,task_id,identity,spec)
+            barrier = db.execute('SELECT reason FROM action_barriers WHERE goal_id=?',
+                                 (task_id,)).fetchone() if task_id else None
+            guard = getattr(self, 'resume_guard', None)
+            if guard is not None and task_id:
+                verdict = guard(task_id, spec)
+                if not verdict.get('ok'):
+                    raise ValueError('GUI action blocked until the environment is observed: '
+                                     + str(verdict.get('reason')))
+            if barrier:
+                raise ValueError('Goal is switching; new actions blocked by barrier: ' + barrier[0])
+            barrier = db.execute('SELECT reason FROM action_barriers WHERE goal_id=?',
+                                 (task_id,)).fetchone() if task_id else None
+            if barrier:
+                raise ValueError('Goal is switching; new actions blocked by barrier: ' + barrier[0])
             mode = db.execute("SELECT value FROM settings WHERE key='mode'").fetchone()[0]
             deadline=db.execute('SELECT expires FROM task_deadlines WHERE task_id=?',(task_id,)).fetchone()
             if deadline and time.time()>=deadline[0]:raise ValueError('Task countdown ended; no new action admitted')
@@ -260,10 +350,25 @@ class Store:
                 raise ValueError('Unresolved action: readonly reconciliation required before new mutation')
             db.execute("INSERT INTO actions(id,task_id,submitted,state,spec,identity) VALUES(?,?,?,?,?,?)",
                        (action_id, task_id or uuid.uuid4().hex, now(), "queued", json.dumps(spec, ensure_ascii=False),json.dumps(identity) if identity else None))
+            if execution:
+                db.execute("CREATE TABLE IF NOT EXISTS action_execution(action_id TEXT PRIMARY KEY,"
+                           "origin TEXT, owner_id TEXT, fencing_token INTEGER, created TEXT)")
+                db.execute("INSERT OR REPLACE INTO action_execution VALUES(?,?,?,?,?)",
+                           (action_id, execution.get('origin'), execution.get('owner_id'),
+                            execution.get('fencing_token'), now()))
         return action_id
 
     def set_task_deadline(self, task_id, expires):
         with self.db() as db:db.execute('INSERT OR REPLACE INTO task_deadlines VALUES(?,?)',(task_id,expires))
+
+    def execution(self, action_id):
+        try:
+            with self.db() as db:
+                row = db.execute('SELECT origin,owner_id,fencing_token FROM action_execution WHERE action_id=?',
+                                 (action_id,)).fetchone()
+            return dict(row) if row else None
+        except Exception:
+            return None
 
     def get(self, action_id):
         with self.db() as db:
@@ -305,10 +410,27 @@ class Store:
                 return row["id"], json.loads(row["spec"])
 
     def finish(self, action_id, state, result):
+        """记录动作结果。
+
+        迟到结果只写事实，不改写已定论的结局：已经走进终态（succeeded/failed/cancelled）
+        的动作不会被一个更晚到达的结果覆盖——否则一次重复回读就能把
+        "已确认成功"改写成 unknown，并把全局准入关掉。
+        """
         with self.db() as db:
-            db.execute("UPDATE actions SET state=?,finished=?,result=? WHERE id=?", (state, now(), json.dumps(result, ensure_ascii=False), action_id))
-            if state == "unknown":
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state FROM actions WHERE id=?", (action_id,)).fetchone()
+            if row is None:
+                db.execute('ROLLBACK')
+                raise KeyError(action_id)
+            if row['state'] != state and row['state'] in {'succeeded', 'failed', 'cancelled'}:
+                db.execute('COMMIT')
+                return {'recorded': False, 'reason': 'already_terminal', 'state': row['state']}
+            db.execute("UPDATE actions SET state=?,finished=?,result=? WHERE id=?",
+                       (state, now(), json.dumps(result, ensure_ascii=False), action_id))
+            if state == "unknown" and row['state'] != 'unknown':
                 db.execute("UPDATE settings SET value='unknown' WHERE key='mode'")
+            db.execute('COMMIT')
+            return {'recorded': True, 'state': state}
 
     def recover(self):
         with self.db() as db:
@@ -585,6 +707,7 @@ class GuestBackend:
 class Worker:
     def __init__(self, store, backend, host_control=False):
         self.store, self.backend = store, backend
+        self.lease_guard = getattr(store, 'lease_guard', None)
         self.host_control=host_control
         self.guest_generation=None
         self.shutdown = threading.Event()
@@ -666,7 +789,95 @@ class Worker:
         (self.store.directory / (action_id + ".result.json")).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return result
 
+    def gui_epoch_required(self) -> bool:
+        try:
+            with self.store.db() as db:
+                row = db.execute("SELECT value FROM settings WHERE key='require_gui_epoch'").fetchone()
+            return bool(row) and str(row[0]) in {'1', 'true', 'True'}
+        except Exception:
+            return False
+
+    def gui_epoch_gate(self, spec):
+        """观察时记录 epoch，执行前比对；不一致或缺版本时返回拒绝结果。"""
+        if spec.get('kind') != 'desktop':
+            return None
+        current = self.gui_epoch()
+        observed = spec.get('observe_epoch')
+        if observed is None:
+            if spec.get('require_gui_epoch') or self.gui_epoch_required():
+                return {'effect': 'refused', 'error': '缺少观察时的 GUI 状态版本，不能把旧截图当成已验证',
+                        'dispatched': False, 'reobserve_required': True, 'gui_epoch': current,
+                        'reason': 'missing_observe_epoch'}
+            return None
+        try:
+            observed = int(observed)
+        except (TypeError, ValueError):
+            return {'effect': 'refused', 'error': 'observe_epoch 不是整数', 'dispatched': False,
+                    'reobserve_required': True, 'gui_epoch': current}
+        if observed != current:
+            return {'effect': 'refused',
+                    'error': f'GUI 状态版本已变化（观察 {observed}，当前 {current}），需要重新观察',
+                    'dispatched': False, 'reobserve_required': True,
+                    'gui_epoch': current, 'observed_epoch': observed}
+        return None
+
+    def gui_epoch(self) -> int:
+        with self.store.db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='gui_epoch'").fetchone()
+        return int(row[0]) if row else 0
+
+    def bump_gui_epoch(self) -> int:
+        """每次 GUI 写操作后递增；观察时记录的 epoch 与当前不同就必须重新观察。"""
+        with self.store.db() as db:
+            db.execute("INSERT OR IGNORE INTO settings VALUES('gui_epoch','0')")
+            db.execute("UPDATE settings SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='gui_epoch'")
+            return int(db.execute("SELECT value FROM settings WHERE key='gui_epoch'").fetchone()[0])
+
+    def gui_resources(self):
+        if getattr(self, '_gui', None) is None:
+            from .resource_lock import ResourceManager
+            self._gui = ResourceManager(self.store)
+        return self._gui
+
+    def gui_acquire(self, spec, inputs, task_id, timeout=30.0):
+        """在派发输入的窗口内独占 vm_gui；超时返回未授予，不阻塞其他任务推理。"""
+        import time as _time
+        manager = self.gui_resources()
+        owner = f'worker:{os.getpid()}:{threading.get_ident()}'
+        priority = int(spec.get('priority') or 3)
+        deadline = _time.monotonic() + timeout
+        attempt = 0
+        while True:
+            attempt += 1
+            grant = manager.acquire('vm_gui', task_id, owner, priority)
+            if grant.get('granted'):
+                return {'granted': True, 'owner': owner, 'task_id': task_id,
+                        'acquired_at': grant['lease']['acquired'], 'attempts': attempt}
+            if _time.monotonic() >= deadline:
+                return grant
+            manager.renew('vm_gui', owner)
+            _time.sleep(0.2)
+
+    def gui_release(self, lease):
+        try:
+            self.gui_resources().release('vm_gui', lease['owner'], lease['task_id'])
+        except Exception:
+            pass
     def execute(self, action_id, spec):
+        guard = getattr(self, 'lease_guard', None)
+        execution = self.store.execution(action_id)
+        origin = (execution or {}).get('origin')
+        token = (execution or {}).get('fencing_token')
+        if (spec or {}).get('_lease_token') is not None:
+            token = spec.get('_lease_token')
+        if guard is not None and origin == 'model' and not token:
+            # 模型来源缺 token：fail-closed，不退化成兼容模式。
+            return 'refused', {'effect': 'refused', 'error': '模型动作缺少决策权，拒绝派发',
+                               'dispatched': False, 'fenced': True}
+        if guard is not None and token is not None and not guard(token):
+            # 决策权已失效：不派发、不触及客户机；动作标记 fenced 供安全对账。
+            return 'refused', {'effect': 'refused', 'error': '决策权已失效，拒绝派发',
+                               'dispatched': False, 'fenced': True}
         try:record=self.store.get(action_id)
         except KeyError:record=None
         identity=record.get('identity') if record else None
@@ -782,7 +993,48 @@ class Worker:
             tool = 'press_key'
         if spec['kind']=='desktop' and tool in {'click','double_click','right_click'} and hasattr(self.backend,'window_transition_probe'):
             windows_before=self.backend.cua('list_windows',{}).get('windows',[])
-        result = self.backend.cua(tool, args)
+        # GUI 使用权只覆盖“派发”这一段：其他任务可以在本任务思考期间操作桌面。
+        lease=None
+        if spec['kind']=='desktop' and (inputs['mouse'] or inputs['keyboard']):
+            task_owner=record['task_id'] if record else 'unbound'
+            lease=self.gui_acquire(spec,inputs,task_owner)
+            if not lease.get('granted'):
+                return 'refused',{'error':'虚拟机 GUI 由其他任务持有，未派发输入','resource':'vm_gui',
+                                  'position':lease.get('position'),'holder':lease.get('holder'),'input':inputs}
+            # 版本校验必须在拿到 GUI 租约之后，否则比对的是别人的执行窗口。
+            gate_result=self.gui_epoch_gate(spec)
+            if gate_result is not None:
+                self.gui_release(lease)
+                return 'refused',gate_result
+            if spec.get('capture') and args.get('scope')!='desktop':
+                # 拿到锁之后重新核对窗口几何：等待期间目标可能被别的任务移动或遮挡。
+                # 核对不可用时继续派发（派发前的几何/命中检查仍生效），但如实标注。
+                try:
+                    current=self.backend.cua('list_windows',{})
+                    windows=[w for w in current.get('windows',[]) if w.get('pid')==args['pid'] and w.get('window_id')==args['window_id']]
+                    if windows and windows[0].get('bounds')!=self.store.check_capture(spec).get('window_bounds'):
+                        self.gui_release(lease)
+                        return 'unknown',{'error':'取得 GUI 锁后目标窗口已变化，需要重新观察再操作','dispatched':False,
+                                          'reobserve_required':True,'input':inputs}
+                except Exception as error:
+                    lease['revalidation']='unavailable:'+str(error)[:120]
+                    # 高风险点击依赖旧观察，核对不可用时宁可拒绝，也不默认放行。
+                    if tool in {'click','double_click','right_click'}:
+                        self.gui_release(lease)
+                        return 'unknown',{'error':'取得 GUI 锁后无法核对目标窗口，拒绝在旧观察上点击',
+                                          'dispatched':False,'reobserve_required':True,'input':inputs,
+                                          'lease':{'revalidation':lease.get('revalidation')}}
+        try:
+            result = self.backend.cua(tool, args)
+        finally:
+            if lease is not None:
+                self.gui_release(lease)
+        if spec['kind']=='desktop' and tool not in READ:
+            try:
+                epoch=self.bump_gui_epoch()
+                result['gui_epoch']=epoch
+            except Exception:
+                pass
         if result.get('effect')=='unknown' and windows_before is not None:
             from .window_transition import post_click_window,verify_transition
             candidate=post_click_window(result.get('error'))
@@ -903,7 +1155,18 @@ class Worker:
                     evidence = {'error': str(error), 'task_action_retried': False}
                     kind = 'transport_unavailable'
                     if self.store.mode() in {'running', 'resume_requested'}:
+                        # 全局暂停必须留痕：说明是客户机传输不可用导致了暂停，
+                        # 而不是某个普通目标失败把整个 Agent 拖停。
                         self.store.set_mode('paused')
+                        try:
+                            with self.store.db() as db:
+                                db.execute('INSERT INTO events(time,kind,detail) VALUES(?,?,?)',
+                                           (now(), 'control_paused',
+                                            json.dumps({'reason': 'guest_transport_unavailable',
+                                                        'task_action_retried': False,
+                                                        'error': str(evidence.get('error'))[:300]})))
+                        except Exception:
+                            pass
                 with self.store.db() as db:
                     db.execute('INSERT INTO events(time,kind,detail) VALUES(?,?,?)',
                                (now(), kind, json.dumps(evidence)))

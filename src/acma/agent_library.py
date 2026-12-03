@@ -20,6 +20,7 @@ class AgentLibrary:
                 CREATE TABLE IF NOT EXISTS snapshots(task_id TEXT PRIMARY KEY,digest TEXT,data TEXT,created TEXT);
                 CREATE TABLE IF NOT EXISTS learning_jobs(task_id TEXT PRIMARY KEY,state TEXT,result TEXT,created TEXT,finished TEXT);
                 CREATE TABLE IF NOT EXISTS skill_successes(skill_id TEXT,task_id TEXT,version INTEGER,created TEXT,PRIMARY KEY(skill_id,task_id));
+                CREATE TABLE IF NOT EXISTS skill_usage(skill_id TEXT,version INTEGER,task_id TEXT,event TEXT,attribution TEXT,evidence_seq INTEGER,reason TEXT,created TEXT,PRIMARY KEY(skill_id,version,task_id,event));
                 CREATE TABLE IF NOT EXISTS skill_issues(skill_id TEXT,version INTEGER,task_id TEXT,category TEXT,reason TEXT,evidence TEXT,created TEXT,PRIMARY KEY(skill_id,version,task_id,category));''')
             # One-time migration requested by the user. Later explicit disable
             # choices persist and are not reset on every service restart.
@@ -87,13 +88,13 @@ class AgentLibrary:
             db.execute('DELETE FROM removed WHERE id=?',(identifier,))
         return self.get(identifier)
 
-    def search_skills(self,query,*,snapshot=None,app=None,limit=5):
+    def search_skills(self,query,*,snapshot=None,app=None,limit=5,keyword_only=False):
         # Index is disposable; source/version truth remains in this library.
         with self.history._knowledge_lock:
             if not hasattr(self,'_skill_index'):
                 from .skill_index import SkillIndex
                 self._skill_index=SkillIndex(self)
-        return self._skill_index.search(query,documents=snapshot['skills'] if snapshot is not None else None,app=app,limit=limit)
+        return self._skill_index.search(query,documents=snapshot['skills'] if snapshot is not None else None,app=app,limit=limit,keyword_only=keyword_only)
 
     def report_issue(self,identifier,version,task_id,category,reason,evidence_seqs):
         if type(version) is not int or version<1:raise ValueError('技能版本无效')
@@ -127,8 +128,11 @@ class AgentLibrary:
         return self.save(identifier,{**doc,'state':'published' if restore else 'archived','enabled':restore,'metadata':metadata},expected_version)
 
     def rollback(self,identifier,version,expected_version):
+        """回滚到指定版本：以旧内容**新增**一版（版本链只增不减），并留下审计标记。"""
+        if type(version) is not int or version<1:raise ValueError('技能版本无效')
         previous=self.get(identifier,version)
-        return self.save(identifier,previous,expected_version)
+        metadata={**(previous.get('metadata') or {}),'rollback_from':int(version),'rollback_at':now()}
+        return self.save(identifier,{**previous,'metadata':metadata},expected_version)
 
     def versions(self,identifier):
         with self.db() as db:return [dict(r) for r in db.execute('SELECT version,created,state,enabled FROM documents WHERE id=? ORDER BY version DESC',(identifier,))]
@@ -142,6 +146,7 @@ class AgentLibrary:
             db.execute('DELETE FROM heads WHERE id=?',(identifier,));db.execute('DELETE FROM documents WHERE id=?',(identifier,))
             db.execute('DELETE FROM skill_successes WHERE skill_id=?',(identifier,))
             db.execute('DELETE FROM skill_issues WHERE skill_id=?',(identifier,))
+            db.execute('DELETE FROM skill_usage WHERE skill_id=?',(identifier,))
 
     def settings(self,patch=None):
         with self.db() as db:
@@ -156,22 +161,118 @@ class AgentLibrary:
             stored={r['key']:json.loads(r['value']) for r in db.execute('SELECT * FROM settings')}
         return {'task_profile':'task-default','auto_learning':True,'learning_effort':'high',**stored}
 
-    def record_success(self,task_id):
+    def derive_usage(self,task_id):
+        """Ledger-derived skill usage. A read is never a success by itself.
+
+        Attribution is step-scoped and evidence-based: a skill is in force for
+        an action only when it was read earlier *in that action's step* (explicit
+        ``step_id`` or the step that was in progress at read time). Several
+        skills can therefore be attributed in one task, each backed by its own
+        step evidence. Reads that cannot be tied to a later action — including
+        reads that happen after the actions — stay ``unattributed`` and never
+        inherit a whole-task success.
+        """
         task=self.history.task(task_id)
-        if not task or task['state']!='verified':return 0
+        if not task:return {'task_id':task_id,'status':'unknown_task','skills':[]}
         with self.history.db() as db:
-            reads=[json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE task_id=? AND kind='knowledge_loaded'",(task_id,))]
-            events=[json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE task_id=? AND kind='native_tool_result'",(task_id,))]
-        from .workflow_graph import META,HISTORY
-        if not any(e.get('tool') not in META|HISTORY|{'read_skill','inspect_pending_actions','reconcile_action'} and not (e.get('result') or {}).get('error') for e in events):return 0
+            rows=[(r['seq'],r['kind'],json.loads(r['data'])) for r in db.execute('SELECT seq,kind,data FROM events WHERE task_id=? ORDER BY seq',(task_id,))]
+        from .workflow_graph import META,HISTORY,READ
+        metadata=META|HISTORY|READ|{'report_skill_issue','reconcile_action','read_skill','search_skills'}
+        loads=[];actions=[];plans=[]
+        for seq,kind,event in rows:
+            if kind=='knowledge_loaded' and event.get('document_kind')=='skill' and isinstance(event.get('document_id'),str):
+                loads.append({'seq':seq,'skill_id':event['document_id'],'version':event.get('version'),
+                    'evidence_id':event.get('evidence_id'),'step_id':event.get('step_id'),
+                    'run_id':event.get('run_id')})
+            elif kind=='plan_updated':
+                steps=(event.get('value') or {}).get('steps') or []
+                plans.append((seq,{step['id']:step.get('status') for step in steps if isinstance(step,dict) and step.get('id')}))
+            elif kind=='native_tool_result' and event.get('tool') not in metadata:
+                result=event.get('result') or {}
+                verification=result.get('verification')
+                if not isinstance(verification,dict):verification={}
+                refused=verification.get('status') in {'refused','unknown','unverified','not_verified','skipped'}
+                effect=result.get('effect')
+                failed=(bool(result.get('error')) or result.get('state') in {'failed','timed_out','stopped','cancelled','unknown'}
+                        or result.get('dispatched') is False or result.get('ok') is False or refused
+                        or effect in {'unverifiable','refused','failed','unknown','not_verified'})
+                actions.append({'seq':seq,'tool':event.get('tool'),'step_id':event.get('step_id'),
+                    'run_id':event.get('run_id'),'failed':failed,'not_dispatched':result.get('dispatched') is False,
+                    'verification_refused':refused})
+        def statuses_at(limit=None):
+            current={}
+            for seq,statuses in plans:
+                if limit is not None and seq>=limit:break
+                current=statuses
+            return current
+        def load_step(load):
+            if isinstance(load.get('step_id'),str):return load['step_id']
+            in_progress=[step for step,status in statuses_at(load['seq']).items() if status=='in_progress']
+            return in_progress[-1] if len(in_progress)==1 else None
+        with self.db() as db:
+            issues={(row[0],row[1]) for row in db.execute("SELECT skill_id,version FROM skill_issues WHERE task_id=? AND category='skill_mismatch'",(task_id,))}
+            known={(row[0],row[1]) for row in db.execute("SELECT id,version FROM documents WHERE kind='skill'")}
+        unique={}
+        for load in loads:
+            key=(load['skill_id'],load['version']);step=load_step(load)
+            entry=unique.setdefault(key,{'skill_id':load['skill_id'],'version':load['version'],
+                'first_event_seq':load['seq'],'evidence_id':load.get('evidence_id'),'steps':set(),'reads':0,
+                'read_events':[],'run_unknown':False})
+            entry['read_events'].append({'seq':load['seq'],'step':step,'evidence_id':load.get('evidence_id'),'run_id':load.get('run_id')})
+            entry['reads']+=1
+            if step:entry['steps'].add(step)
+        # Per action, only reads that happened earlier *and in that same known
+        # step* count. A later re-read never retroactively changes an earlier
+        # linkage, and an unknown step (None on either side) never counts.
+        attempts={}
+        for action in actions:
+            if not action['step_id']:continue
+            candidates=[(key,read) for key,entry in unique.items() for read in entry['read_events']
+                if read['step']==action['step_id'] and read['seq']<action['seq']
+                and not (read.get('run_id') and action.get('run_id') and read['run_id']!=action['run_id'])]
+            if not candidates:continue
+            key,read=max(candidates,key=lambda item:(item[1]['seq'],item[0]))
+            attempts.setdefault(key,[]).append(action)
+            if not read.get('run_id') or not action.get('run_id'):
+                unique[key]['run_unknown']=True
+        final=statuses_at();verified=task['state']=='verified';skills=[];attributed=[]
+        for key,entry in sorted(unique.items(),key=lambda item:item[1]['first_event_seq']):
+            used=attempts.get(key,[])
+            steps_completed=all(final.get(action['step_id'])=='completed' for action in used)
+            if key in issues:event,reason='unattributed','reported_inapplicable'
+            elif not actions:event,reason='loaded',None
+            elif not used:event,reason='unattributed','step_unknown' if not entry['steps'] else 'no_step_linked_action'
+            elif verified and steps_completed and not any(action['failed'] for action in used):event,reason='succeeded',None
+            else:event,reason='attempted',None
+            if event=='succeeded':attributed.append([entry['skill_id'],entry['version']])
+            skills.append({'skill_id':entry['skill_id'],'version':entry['version'],'event':event,
+                'reads':entry['reads'],'steps':sorted(entry['steps']),'action_seqs':[action['seq'] for action in used],
+                'attribution':('step_linked_run_unknown' if used and entry.get('run_unknown') else
+                               'step_linked' if used else 'not_attributed'),
+                'read_seqs':[read['seq'] for read in entry['read_events']],
+                'loaded_event_seq':entry['read_events'][0]['seq'] if entry['read_events'] else None,
+                'evidence_id':entry.get('evidence_id'),'reason':reason,'known_version':key in known})
+        return {'task_id':task_id,'status':'derived','state':task['state'],'action_count':len(actions),
+            'attributed':attributed,'rule':'step_linked_actions','skills':skills}
+
+    def usage(self,task_id):
+        derived=self.derive_usage(task_id)
+        with self.db() as db:
+            stored=[dict(row) for row in db.execute('SELECT * FROM skill_usage WHERE task_id=? ORDER BY skill_id',(task_id,))]
+        return {**derived,'persisted':stored}
+
+    def record_success(self,task_id):
+        """Idempotent, attributed success counting; legacy skill_successes stays readable."""
+        derived=self.derive_usage(task_id)
+        if derived.get('state')!='verified' or not derived.get('action_count'):return 0
         count=0
         with self.db() as db:
-            for read in reads:
-                if read.get('document_kind')!='skill':continue
-                identifier=read['document_id'];version=read['version']
-                if db.execute("SELECT 1 FROM skill_issues WHERE skill_id=? AND version=? AND task_id=? AND category='skill_mismatch'",(identifier,version,task_id)).fetchone():continue
-                if db.execute("SELECT 1 FROM documents WHERE id=? AND version=? AND kind='skill'",(identifier,version)).fetchone():
-                    count+=db.execute('INSERT OR IGNORE INTO skill_successes VALUES(?,?,?,?)',(identifier,task_id,version,now())).rowcount
+            for entry in derived['skills']:
+                db.execute('INSERT OR IGNORE INTO skill_usage VALUES(?,?,?,?,?,?,?,?)',
+                    (entry['skill_id'],entry['version'],task_id,entry['event'],entry['attribution'],entry['loaded_event_seq'],entry['reason'],now()))
+                if entry['event']!='succeeded' or not entry['known_version']:continue
+                if not db.execute("SELECT 1 FROM documents WHERE id=? AND version=? AND kind='skill'",(entry['skill_id'],entry['version'])).fetchone():continue
+                count+=db.execute('INSERT OR IGNORE INTO skill_successes VALUES(?,?,?,?)',(entry['skill_id'],task_id,entry['version'],now())).rowcount
         return count
 
     def snapshot(self,task_id):
@@ -200,7 +301,7 @@ class AgentLibrary:
             derived=[r['id'] for r in db.execute('SELECT DISTINCT id FROM documents WHERE kind=\'experience\' OR json_extract(metadata,\'$.origin\')=\'learned\'')]
             for identifier in derived:
                 db.execute('DELETE FROM heads WHERE id=?',(identifier,));db.execute('DELETE FROM documents WHERE id=?',(identifier,))
-            db.execute('DELETE FROM snapshots');db.execute('DELETE FROM learning_jobs');db.execute('DELETE FROM skill_successes');db.execute('DELETE FROM skill_issues')
+            db.execute('DELETE FROM snapshots');db.execute('DELETE FROM learning_jobs');db.execute('DELETE FROM skill_successes');db.execute('DELETE FROM skill_issues');db.execute('DELETE FROM skill_usage')
         from .skill_index import SkillIndex
         SkillIndex(self).clear()
 
