@@ -1,4 +1,4 @@
-export type GraphItem={id:string,task_id?:string,kind:string,title:string,status:string,revision:number,step_id:string|null,summary:string,source?:string,artifact_ids:string[],event_seq?:number,event_time?:string,event_id?:number,seconds?:number,thinking?:string,order?:number,detail?:string,provenance?:string,attempt_group?:string,attempt_number?:number,step_label?:string,timeline_order?:number,message_ids?:string[],step_stats?:{operations:number,seconds:number,summary:string},expanded?:boolean};
+export type GraphItem={id:string,task_id?:string,kind:string,title:string,status:string,revision:number,step_id:string|null,summary:string,source?:string,artifact_ids:string[],event_seq?:number,event_time?:string,event_id?:number,action_id?:string,seconds?:number,thinking?:string,order?:number,detail?:string,provenance?:string,attempt_group?:string,attempt_number?:number,step_label?:string,timeline_order?:number,message_ids?:string[],step_stats?:{operations:number,seconds:number,summary:string},expanded?:boolean};
 export type GraphLink={id:string,source:string,target:string,kind:string,label:string,planned?:boolean};
 export type MessageLink={message_id:string,node_ids:string[],relation:string};
 export type GraphFocus={task_id:string,node_ids:string[],serial:number};
@@ -6,7 +6,7 @@ export type Workflow={task_id:string,nodes:GraphItem[],edges:GraphLink[],step_co
 export function graphBelongsTo(graph:Workflow,taskId:string){return graph.task_id===taskId&&graph.nodes.every(n=>!n.task_id||n.task_id===taskId);}
 export type PlannedStep={id:string,title:string,status:string,revision:number,created_revision?:number,depends_on?:string[],completion_condition?:string,route_order?:number};
 export const kindLabels:Record<string,string>={goal:'用户目标',plan:'规划',replan:'重新规划',milestone:'计划步骤',operation:'操作目标',attempt:'操作尝试',decision:'模型决策',action:'执行动作',observation:'环境观察',evidence:'证据',assessment:'步骤判断',finish:'任务结果'};
-export const graphStatuses:Record<string,string>={waiting_event:'等待事件',waiting_continue:'等待继续',paused_by_user:'用户已暂停',reporting:'正在汇报',ignored:'无需处理',pending:'待执行',running:'进行中',in_progress:'进行中',completed:'已完成',recorded:'已记录',confirmed:'已确认',observed:'已读取',unverified:'效果待核对',unknown:'结果未知',refused:'未派发 / 被拒绝',failed:'失败',blocked:'受阻',cancelled:'已取消',replaced:'旧路线',verified:'核验通过',error:'错误',needs_review:'待核验',needs_human:'需要协助',budget_exhausted:'倒计时结束',interrupted:'已中断',historical:'历史记录',stopped:'已停止'};
+export const graphStatuses:Record<string,string>={succeeded:'执行成功',timed_out:'已超时',waiting_event:'等待事件',waiting_continue:'等待继续',paused_by_user:'用户已暂停',reporting:'正在汇报',ignored:'无需处理',pending:'待执行',running:'进行中',in_progress:'进行中',completed:'已完成',recorded:'已记录',confirmed:'已确认',observed:'已读取',unverified:'效果待核对',unknown:'结果未知',refused:'未派发 / 被拒绝',failed:'失败',blocked:'受阻',cancelled:'已取消',replaced:'旧路线',verified:'核验通过',error:'错误',needs_review:'待核验',needs_human:'需要协助',budget_exhausted:'倒计时结束',interrupted:'已中断',historical:'历史记录',stopped:'已停止'};
 
 export function plannedGraph(task:{id:string,goal:string,milestones:PlannedStep[]}):Workflow{
  const nodes:GraphItem[]=[{id:'goal',kind:'goal',title:'用户目标',status:'recorded',revision:1,step_id:null,summary:task.goal,source:'用户请求',artifact_ids:[]}];
@@ -136,4 +136,90 @@ export function layoutOverview(graph:Workflow,expandedId:string|null){
  const visible=new Set(nodes.map(n=>n.id));
  const auxiliaryEdges=[...edges.filter(e=>['outcome_reference','detail_reference'].includes(e.kind)),...graph.edges.filter(e=>visible.has(e.source)&&visible.has(e.target)&&['feedback','supports','decision_reference'].includes(e.kind))];
  return {nodes,edges:edges.filter(e=>!['outcome_reference','detail_reference'].includes(e.kind)),auxiliaryEdges,cyclic};
+}
+
+
+// Reuse the dependency levels from the detailed layout. Parallel branches
+// share a row. Do not invent a dependency on a terminal result.
+export function compactOverview(graph:Workflow){
+ const layout=layoutOverview(graph,null);
+ const levels=[...new Set(layout.nodes.map(n=>n.position.x))].sort((a,b)=>a-b);
+ const nodes=levels.flatMap((level,row)=>{
+  const siblings=layout.nodes.filter(n=>n.position.x===level).sort((a,b)=>a.position.y-b.position.y);
+  return siblings.map((node,index)=>({...node,height:96,position:{
+   x:(index-(siblings.length-1)/2)*328,y:row*154,
+  }}));
+ });
+ return {...layout,nodes};
+}
+
+// A column records ownership and order, never an assertion that a tool succeeded.
+export type DeliveryStages={stages:{title:string,actions?:{
+ action_id:string,label:string,state:string,seconds:number|null,started?:string,finished?:string,tool?:string
+}[]}[]};
+
+export function stepColumns(graph:Workflow,delivery?:DeliveryStages){
+ const headers=graph.nodes.filter(n=>n.kind==='milestone').sort((a,b)=>(a.order??0)-(b.order??0));
+ const steps=new Map(headers.filter(n=>n.step_id).map(n=>[n.step_id,n]));
+ const unassigned=headers.find(n=>n.id==='unassigned');
+ const goal=graph.nodes.find(n=>n.kind==='goal');
+ const finish=graph.nodes.find(n=>n.kind==='finish');
+ const qq=graph.nodes.filter(n=>/^qq:\d+$/.test(n.id)).sort((a,b)=>Number(a.id.slice(3))-Number(b.id.slice(3)));
+ const intake=qq.filter(n=>graph.edges.some(e=>e.source===n.id&&e.target==='goal'));
+ const columns=[...intake,goal,...headers,finish,...qq.filter(n=>!intake.includes(n))].filter((n):n is GraphItem=>!!n);
+ const buckets=new Map(columns.map(n=>[n.id,[] as GraphItem[]]));
+ const ordered=(n:GraphItem)=>n.event_seq??n.order??Infinity;
+ const rank=(n:GraphItem)=>['operation','decision','attempt','action','observation','evidence','assessment'].indexOf(n.kind);
+ const actionIds=new Set(graph.nodes.map(n=>n.action_id).filter(Boolean));
+ for(const n of graph.nodes){
+  if(buckets.has(n.id))continue;
+  const owner=(n.step_id?steps.get(n.step_id):undefined)||
+   (['plan','replan'].includes(n.kind)?goal:unassigned)||goal;
+  if(owner)buckets.get(owner.id)!.push(n);
+  else {columns.push(n);buckets.set(n.id,[])}
+ }
+ for(const header of qq){
+  const actions=delivery?.stages[Number(header.id.slice(3))]?.actions||[];
+  for(const [index,action] of actions.entries()){
+   if(action.action_id&&actionIds.has(action.action_id))continue;
+   if(action.action_id)actionIds.add(action.action_id);
+   buckets.get(header.id)!.push({
+    id:'qq-action:'+(action.action_id||header.id+':'+index),task_id:graph.task_id,kind:'action',
+    title:action.label,status:action.state,step_id:null,revision:1,order:index,
+    source:'QQ 动作账本',action_id:action.action_id,artifact_ids:[],
+    summary:action.tool||action.label,detail:[action.started,action.finished].filter(Boolean).join(' · '),
+    seconds:action.seconds??undefined,event_time:action.started||action.finished
+   });
+  }
+ }
+ const nodes:(GraphItem&{position:{x:number,y:number},height:number})[]=[];
+ const edges:GraphLink[]=[];
+ const operations=(n:GraphItem)=>n.kind==='action'||n.kind==='observation'&&!qq.includes(n);
+ const heads=columns.map((header,col)=>{
+  const body=buckets.get(header.id)!;
+  body.sort((a,b)=>ordered(a)-ordered(b)||rank(a)-rank(b));
+  const count=body.filter(operations).length;
+  const name=header.kind==='milestone'&&header.step_id?'步骤 '+(headers.indexOf(header)+1)+' · '+header.title:header.title;
+  let y=0,previous:GraphItem|undefined;
+  for(const item of [header,...body]){
+   const height=nodeHeight(item);
+   const step_label=item===header?(count?count+' 个动作':undefined):name;
+   nodes.push({...item,step_label,position:{x:col*358,y},height});
+   if(previous){
+    const refusal=item.status==='refused'&&item.kind==='evidence';
+    edges.push({id:'column:'+previous.id+'>'+item.id,source:previous.id,target:item.id,
+     kind:refusal?'rejection':'local_flow',label:''});
+   }
+   previous=item;y+=height+58;
+  }
+  return {id:header.id,name,count};
+ });
+ const keys=new Set(edges.map(e=>e.source+'>'+e.target));
+ for(const e of graph.edges){
+  if(buckets.has(e.source)&&buckets.has(e.target)&&e.kind==='dependency'){
+   keys.add(e.source+'>'+e.target);edges.push({...e,label:''});
+  }
+ }
+ const auxiliaryEdges=graph.edges.filter(e=>!keys.has(e.source+'>'+e.target));
+ return {nodes,edges,auxiliaryEdges,cyclic:false,heads};
 }

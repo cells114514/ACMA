@@ -257,7 +257,7 @@ class EventRuntime:
             recoverable=bool(db.execute('SELECT 1 FROM task_runs WHERE task_id=? AND snapshot IS NOT NULL',(task,)).fetchone())
             return {**route,'forwarded_to_task_id':row[0] if row else None,'recoverable':recoverable}
 
-    def claim(self,owner,only_tasks=None):
+    def claim(self,owner,only_tasks=None,*,event_type=None):
         """认领一条可执行事件。
 
         `only_tasks` 是**认领前**的过滤：名单外的事件保持原状态（不会被认领、
@@ -271,6 +271,9 @@ class EventRuntime:
                  "(SELECT task_id FROM task_routes WHERE state IN "
                  "('paused_by_user','cancelled','waiting_continue','waiting_event','needs_review','yielded')))")
             params=[self.history.conversation_id]
+            if event_type is not None:
+                sql += ' AND type=?'
+                params.append(event_type)
             if only_tasks is not None:
                 tasks=sorted({task for task in only_tasks if task})
                 if not tasks:

@@ -28,7 +28,8 @@ class VMTests(unittest.TestCase):
             self.assertIn('parameters',library.describe(tool['name']))
 
     def test_receipt_survives_restart_and_pending_prevents_second_launch(self):
-        with patch('acma.vm_tools.subprocess.Popen',return_value=Mock(pid=123)) as launch:
+        with patch('acma.vm_tools.subprocess.Popen',return_value=Mock(pid=123)) as launch, \
+                patch('acma.vm_tools.exited_process_evidence',return_value='alive'):
             result=self.vm.call('vm_restart',{})
             self.assertEqual(result['state'],'running')
             request=json.loads(next(self.vm.directory.glob('*.request.json')).read_text(encoding='utf-8'))
@@ -41,6 +42,34 @@ class VMTests(unittest.TestCase):
             output.write_text(json.dumps({'state':'unknown','operation_id':result['operation_id']}),encoding='utf-8')
             self.assertEqual(again.call('vm_start',{})['state'],'refused')
             self.assertEqual(launch.call_count,1)
+
+    def test_worker_exit_without_receipt_is_unknown_and_still_fenced(self):
+        with patch('acma.vm_tools.subprocess.Popen',return_value=Mock(pid=123)) as launch, \
+                patch('acma.vm_tools.exited_process_evidence',return_value='alive') as worker:
+            result=self.vm.call('vm_shutdown',{})
+            identifier=result['operation_id']
+            reopened=VMTools(self.vm.directory)
+            worker.return_value='exited'
+            status=reopened.call('vm_operation_status',{'operation_id':identifier})
+            self.assertEqual((status['state'],status['worker_state']),('unknown','exited'))
+            self.assertFalse(status['retry_action'])
+            self.assertEqual(reopened.call('vm_start',{})['state'],'refused')
+            worker.return_value='unknown'
+            self.assertEqual(reopened.status(identifier)['worker_state'],'unknown')
+            self.assertEqual(reopened.status(identifier)['state'],'unknown')
+            self.assertEqual(launch.call_count,1)
+
+    def test_reused_pid_is_not_the_original_worker(self):
+        identifier='a'*32
+        request,_=self.vm.paths(identifier)
+        request.write_text(json.dumps({
+            'tool':'vm_shutdown','started_at':'2026-12-04T00:00:00+00:00',
+            'launched':True,'pid':123,'worker_started_at':1000.0,
+        }),encoding='utf-8')
+        with patch('acma.vm_tools.exited_process_evidence',return_value='alive'), \
+                patch('acma.vm_tools.process_started_at',return_value=1001.0):
+            status=self.vm.status(identifier)
+        self.assertEqual((status['state'],status['worker_state']),('unknown','exited'))
 
     def test_launch_failure_is_explicit_unsent(self):
         with patch('acma.vm_tools.subprocess.Popen',side_effect=OSError('not installed')):

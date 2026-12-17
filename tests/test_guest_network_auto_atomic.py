@@ -41,6 +41,7 @@ function Check([string]$Name, [bool]$Ok, $Detail) {
 }
 # 1) 原子写：写入后内容可解析、不残留 .tmp
 $target = Join-Path $work 'binding.json'
+Write-JsonAtomic $target @{vm_id = 'old'; n = 1}
 Write-JsonAtomic $target @{vm_id = 'vm-1'; computer = 'X'; n = 2}
 $state = Test-JsonFileState $target
 Check 'atomic_write_parses' ($state.parses -and $state.length -gt 0) $state

@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .task_context import format_task_thread_id
+
 CHECKPOINT_WRITE_KIND = 'checkpoint_write'
 FIELDS = ('goal_id', 'step_id', 'checkpoint_id', 'run_id', 'thread_id')
 
@@ -54,7 +56,7 @@ class CommitEvidence:
 def context_for(history, goal_id, run_id, step_id, plan_revision, fencing_token):
     return RunContext(goal_id=goal_id, run_id=run_id, step_id=step_id,
                       plan_revision=int(plan_revision), fencing_token=int(fencing_token),
-                      thread_id='%s:%s' % (history.conversation_id, goal_id))
+                      thread_id=format_task_thread_id(history.conversation_id, goal_id))
 
 
 def checkpoint_store_path(history):
@@ -150,7 +152,7 @@ def verify_receipt(history, proof, goal_id, step_id, checkpoint_id, run_id, thre
         return 'checkpoint_binding_source_unavailable'
     expected = {'goal_id': goal_id, 'step_id': step_id, 'checkpoint_id': checkpoint_id,
                 'run_id': run_id,
-                'thread_id': thread_id or '%s:%s' % (history.conversation_id, goal_id)}
+                'thread_id': thread_id or format_task_thread_id(history.conversation_id, goal_id)}
     for key, value in expected.items():
         if proof.get(key) != value:
             return 'checkpoint_binding_proof_mismatch:%s' % key

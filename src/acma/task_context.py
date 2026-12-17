@@ -10,6 +10,11 @@ import threading
 import time
 
 
+def format_task_thread_id(conversation_id, task_id):
+    """统一推理线程键的编码。执行入口和回执签发分别按各自契约校验必填字段。"""
+    return f'{conversation_id}:{task_id}'
+
+
 class TaskExecutionContext:
     def __init__(self, task_id: str, run_id: str | None = None, budget_seconds: int = 300):
         self.task_id = task_id

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {continuationBody} from '../src/eventControls.ts';
+import {continuationBody,handoffStatus,pauseRequestPending} from '../src/eventControls.ts';
 import {graphBelongsTo,plannedGraph} from '../src/workflow.ts';
 
 test('continuation request carries the selected task version and stable request id',()=>{
@@ -21,4 +21,23 @@ test('identical local step ids remain scoped to their owning task graph',()=>{
  assert.equal(graphBelongsTo(a,'A'),true);assert.equal(graphBelongsTo(b,'A'),false);
  assert.equal(a.nodes.find(n=>n.step_id==='same').task_id,'A');
  assert.equal(graphBelongsTo({...a,nodes:[...a.nodes,b.nodes[1]]},'A'),false);
+});
+
+test('handoff receipt distinguishes unclaimed wake, run start, and failed recovery',()=>{
+ const handoff={phase:'switch_committed',settled:1,wake_state:'received',target_run_id:null,target_run_state:null};
+ assert.equal(handoffStatus(handoff),'等待目标领取');
+ assert.equal(handoffStatus({...handoff,wake_state:'claimed'}),'已领取，等待开始');
+ assert.equal(handoffStatus({...handoff,wake_state:'expired'}),'目标恢复待核对');
+ assert.equal(handoffStatus({...handoff,target_run_id:'run-B',target_run_state:'running'}),'目标已接手');
+ assert.equal(handoffStatus({...handoff,target_run_id:'run-B',target_run_state:'needs_review'}),'目标恢复待核对');
+});
+
+test('only the matching pause receipt or a verified controller pause settles the pending request',()=>{
+ const request={task:'A',run:'A-current'};
+ const state={active_task:'A',active_run:'A-current',controller:'running'};
+ const route={task_id:'A',active_run:'A-previous',state:'paused_by_user'};
+ assert.equal(pauseRequestPending(request,state,route),true);
+ assert.equal(pauseRequestPending(request,state,{...route,active_run:'A-current'}),false);
+ assert.equal(pauseRequestPending(request,{...state,controller:'paused'},route),false);
+ assert.equal(pauseRequestPending(request,{...state,active_task:'B',active_run:'B-current'},route),false);
 });

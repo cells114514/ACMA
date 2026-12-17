@@ -38,6 +38,17 @@ class NetworkTests(unittest.TestCase):
                 return {'verified': True}
         return Fake()
 
+    def test_fixed_link_checks_pin_without_default_switch_fallback(self):
+        config = dict(self.config, network_mode='internal_static',
+                      host_address='192.168.250.1', address='192.168.250.2')
+        self.path.write_text(json.dumps(config), encoding='utf-8')
+        remote = self.remote([config['address']])
+        result, evidence = refresh(remote, config, self.path, self.fail)
+        self.assertEqual(result, config)
+        self.assertEqual(evidence['status'], 'internal_static_verified')
+        with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+            refresh(self.remote(), config, self.path, self.fail)
+
     def test_rebind_only_authenticated_identity_and_preserve_pin(self):
         r = self.remote(['10.46.171.22'])
         result, evidence = refresh(r, self.config, self.path, lambda: inventory('10.46.171.22'))

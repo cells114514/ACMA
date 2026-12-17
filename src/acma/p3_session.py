@@ -7,14 +7,14 @@ from .model_session import ModelSession,obj,arr,TEXT,COMPLETION,schema,clean_dis
 from .p2_desktop_agent import SYSTEM
 from .task_contract import completion_requirements
 from .p3_policy import AgentPolicy
-from .p3_state import PlanState
+from .p3_state import PlanState, STEP_ID_PATTERN
 from .response_protocol import prompt_schema
 from .prompt_layout import cache_ordered_context
 from .model_session import MEMORY,DIAGNOSTIC_READ_TOOLS
 from .task_contract import READ
 from .p2_context import summarize
 
-STEP=obj({'id':{'type':'string','pattern':r'[A-Za-z][A-Za-z0-9_-]{0,39}'},
+STEP=obj({'id':{'type':'string','pattern':STEP_ID_PATTERN},
           'title':TEXT,'entry_condition':TEXT,'completion_condition':TEXT,'depends_on':arr(TEXT,16)})
 STEP['properties'].update(status={'type':'string','enum':['pending','in_progress','blocked','completed','cancelled']},
                           evidence_ids=arr({'type':'integer','minimum':1},16),reason=TEXT,

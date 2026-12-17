@@ -389,6 +389,17 @@ CREATE TABLE IF NOT EXISTS command_cancellations(action_id TEXT PRIMARY KEY,requ
             row['operation'] = spec.get('tool', spec['kind'])
         return rows
 
+    def gui_epoch(self):
+        with self.db() as db:
+            row=db.execute("SELECT value FROM settings WHERE key='gui_epoch'").fetchone()
+        return int(row[0]) if row else 0
+
+    def bump_gui_epoch(self):
+        with self.db() as db:
+            db.execute("INSERT OR IGNORE INTO settings VALUES('gui_epoch','0')")
+            db.execute("UPDATE settings SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='gui_epoch'")
+            return int(db.execute("SELECT value FROM settings WHERE key='gui_epoch'").fetchone()[0])
+
     def claim(self):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -709,6 +720,7 @@ class Worker:
         self.store, self.backend = store, backend
         self.lease_guard = getattr(store, 'lease_guard', None)
         self.host_control=host_control
+        self.command_start_fault = None
         self.guest_generation=None
         self.shutdown = threading.Event()
         self._lock_file = None
@@ -785,6 +797,7 @@ class Worker:
                 image = self.store.directory / (action_id + ".png")
                 image.write_bytes(base64.b64decode(result.pop(key), validate=True))
                 result["image_path"] = str(image)
+                result['observed_gui_epoch'] = self.gui_epoch()
         result["observed_at"] = now()
         (self.store.directory / (action_id + ".result.json")).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return result
@@ -822,16 +835,11 @@ class Worker:
         return None
 
     def gui_epoch(self) -> int:
-        with self.store.db() as db:
-            row = db.execute("SELECT value FROM settings WHERE key='gui_epoch'").fetchone()
-        return int(row[0]) if row else 0
+        return self.store.gui_epoch()
 
     def bump_gui_epoch(self) -> int:
         """每次 GUI 写操作后递增；观察时记录的 epoch 与当前不同就必须重新观察。"""
-        with self.store.db() as db:
-            db.execute("INSERT OR IGNORE INTO settings VALUES('gui_epoch','0')")
-            db.execute("UPDATE settings SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='gui_epoch'")
-            return int(db.execute("SELECT value FROM settings WHERE key='gui_epoch'").fetchone()[0])
+        return self.store.bump_gui_epoch()
 
     def gui_resources(self):
         if getattr(self, '_gui', None) is None:
@@ -931,6 +939,10 @@ class Worker:
                     if not spec.get('background'):args['timeout_ms']=min(args['timeout_ms'],remaining_ms)
             started = self.backend.request("command_start", arguments=args)
             if started.get('outcome')=='rejected_before_dispatch' and started.get('dispatched') is False:return 'refused',started
+            if self.command_start_fault is not None:
+                fault = self.command_start_fault(record, args, started)
+                if fault is not None:
+                    return "unknown", fault
             if spec.get('command_v2') and spec.get('background'):
                 return 'succeeded',{'state':started['command'].get('state','starting'),'persistent':True,'computer':started.get('computer'),'user_sid':started.get('user_sid'),'exit_confirmed':False,'dispatched':True}
             cancelled = False

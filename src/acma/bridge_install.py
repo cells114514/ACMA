@@ -231,6 +231,12 @@ class Installer:
             config['known_hosts']=str(stage/'known_hosts');config['ssh_config']=str(stage/'ssh_config')
             Path(config['known_hosts']).write_text('acma-'+binding['vm_id'].lower()+' '+config['host_key']+'\n',encoding='utf-8')
             Path(config['ssh_config']).write_text('Host *\n    LogLevel ERROR\n',encoding='utf-8')
+        if setup.get('control_mac'):
+            if (report['host_address'], report['address']) != ('192.168.250.1', '192.168.250.2'):
+                raise ValueError('Fixed control link address mismatch')
+            config['network_mode'] = 'internal_static'
+        else:
+            config.pop('network_mode', None)
         config.update(address=report['address'],host_address=report['host_address'])
         backend=GuestBackend();backend.own_input(True)
         health=backend.remote.request(config,'health',health_timeout=10)

@@ -6,6 +6,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from .control import ROOT, now
+from .qq_trace import attach as attach_qq
 from .model_session import clean_display
 
 
@@ -278,7 +279,7 @@ class ConversationStore:
             latest=db.execute('SELECT coalesce(max(seq),0) FROM events WHERE task_id=?',(task_id,)).fetchone()[0]
             artifacts=[dict(r) for r in db.execute('SELECT id,path,step_id,time,kind FROM artifacts WHERE task_id=?',(task_id,))]
             messages=[dict(r) for r in db.execute('SELECT * FROM messages WHERE task_id=? ORDER BY time,rowid',(task_id,))]
-            key=(task_id,latest,len(artifacts),task['state'],len(messages),full)
+            key=(task_id,latest,len(artifacts),task['state'],len(messages),full,task.get('qq',{}).get('version'))
             cache=dict(getattr(self,'_workflow_cache',{}))
             if key in cache:return cache[key]
             rows=db.execute("SELECT seq,time,kind,data FROM events WHERE task_id=? AND kind IN ('plan_updated','native_tool_result','model_response','planning_requested','agent_feedback') ORDER BY seq",(task_id,)).fetchall()
@@ -301,6 +302,7 @@ class ConversationStore:
             tasks = [dict(r) for r in db.execute('SELECT * FROM tasks ORDER BY created DESC LIMIT ?', (min(limit, 500),))]
             messages = [message_row(r) for r in db.execute('SELECT * FROM messages ORDER BY time DESC,rowid DESC LIMIT 150')][::-1]
             sequence = db.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()[0]
+            attach_qq(db, tasks)
             for task in tasks:
                 task['result'] = json.loads(task['result']) if task['result'] else None
                 task['milestones'] = [json.loads(r['data']) for r in db.execute('SELECT data FROM milestones WHERE task_id=? ORDER BY rowid', (task['id'],))]
@@ -312,6 +314,7 @@ class ConversationStore:
             row=db.execute('SELECT * FROM tasks WHERE id=?',(identifier,)).fetchone()
             if row is None:return None
             task=dict(row)
+            attach_qq(db, [task])
             task['result']=json.loads(task['result']) if task['result'] else None
             task['milestones']=[json.loads(r['data']) for r in db.execute('SELECT data FROM milestones WHERE task_id=? ORDER BY rowid',(identifier,))]
             task['artifacts']=[{k:r[k] for k in ('id','step_id','time','kind')} for r in db.execute('SELECT * FROM artifacts WHERE task_id=?',(identifier,))]

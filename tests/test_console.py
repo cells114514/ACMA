@@ -497,6 +497,21 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(current.status_code,200,current.text)
         self.assertEqual(bridge.control.mode(),'pause_requested')
 
+    def test_workbench_can_pause_and_resume_an_idle_controller(self):
+        from fastapi.testclient import TestClient
+        from acma.console_service import Console, create_app
+        console = Console(self.ledger, self.bridge().control)
+        self.addCleanup(console.close)
+        console.worker_ready = True
+        client = TestClient(create_app(console, start_worker=False, token='test-token'),
+                            cookies={'acma_console':'test-token'})
+        pause = client.post('/api/control/pause', json={})
+        self.assertEqual(pause.json()['controller'], 'pause_requested')
+        console.control.set_mode('paused')
+        resume = client.post('/api/control/resume_controller', json={})
+        self.assertEqual(resume.json()['controller'], 'resume_requested')
+        self.assertEqual(client.post('/api/control/resume_controller', json={}).status_code, 409)
+
     def test_message_retry_is_idempotent_and_stop_invalidates_queued_generation(self):
         from acma.console_service import Console
         console=Console(self.ledger,Store(self.path/'control'));console.worker_ready=True

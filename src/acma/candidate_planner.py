@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -138,6 +139,8 @@ class PlanningError(ValueError):
 
 def validate_candidate(plan, known_steps=None):
     """严格校验 planner 输出：结构、id 唯一、依赖存在且无环、估时有界、长度受限。"""
+    from .p3_state import STEP_ID_PATTERN
+
     if not isinstance(plan, dict):
         raise PlanningError('candidate_not_object')
     steps = plan.get('steps')
@@ -150,7 +153,7 @@ def validate_candidate(plan, known_steps=None):
         if not isinstance(step, dict):
             raise PlanningError('candidate_step_not_object')
         step_id = step.get('id')
-        if not isinstance(step_id, str) or not step_id.strip() or len(step_id) > 64:
+        if not isinstance(step_id, str) or not re.fullmatch(STEP_ID_PATTERN, step_id):
             raise PlanningError('candidate_step_id_invalid')
         title = step.get('title') or ''
         if not isinstance(title, str) or len(title) > MAX_TITLE:

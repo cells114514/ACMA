@@ -55,6 +55,12 @@ def process_started_at(pid=None):
             import ctypes
             from ctypes import wintypes
             kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *([filetime_ptr] * 4)]
+            kernel.GetProcessTimes.restype = wintypes.BOOL
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
             handle = kernel.OpenProcess(0x1000, False, int(pid))
             if not handle:
                 return None
@@ -63,8 +69,9 @@ def process_started_at(pid=None):
                 exit_t = wintypes.FILETIME()
                 kt = wintypes.FILETIME()
                 ut = wintypes.FILETIME()
-                kernel.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_t),
-                                       ctypes.byref(kt), ctypes.byref(ut))
+                if not kernel.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_t),
+                                              ctypes.byref(kt), ctypes.byref(ut)):
+                    return None
                 stamp = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
                 return (stamp / 1e7) - 11644473600.0
             finally:

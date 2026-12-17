@@ -1,0 +1,12 @@
+.qq-receipt {
+  padding: .65rem .85rem;
+  margin: .5rem 0;
+  border: 1px solid currentColor;
+  border-radius: .7rem;
+  overflow-wrap: anywhere;
+  font-size: .92rem;
+  flex-shrink: 0;
+}
+.qq-receipt summary { cursor: pointer; font-weight: 600; }
+.qq-receipt > div { margin: .65rem 0; }
+.qq-receipt small { display: block; opacity: .8; margin: .25rem 0; }

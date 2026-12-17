@@ -19,7 +19,7 @@ from .control import ROOT, Store, Worker, GuestBackend
 from .conversation import ConversationStore
 from .model_session import RequestSettings
 from .bridge_registry import BridgeRegistry
-from .task_context import ContextRegistry
+from .task_context import ContextRegistry, format_task_thread_id
 from .event_runtime import EventRuntime
 
 
@@ -35,7 +35,7 @@ def task_thread_id(conversation_id, task_id, run_id=None):
     """模型推理线程标识：任务级隔离；run_id 只用于审计，不参与隔离。"""
     if not task_id:
         raise ValueError('task_id required for an isolated model thread')
-    return f'{conversation_id}:{task_id}'
+    return format_task_thread_id(conversation_id, task_id)
 
 
 WEB_GOAL_A_PREFIX = 'ACMA 网页验收任务 A：'
@@ -46,6 +46,15 @@ COORD_GOAL_A_PREFIX = 'ACMA 坐标验收任务 A：'
 COORD_GOAL_B_PREFIX = 'ACMA 坐标验收任务 B：'
 COORD_MARK_A = 'ACMA-NFX-A-68'
 COORD_MARK_B = 'ACMA-NFX-B-68'
+
+
+def command_ack_fixture_script(nonce):
+    if not re.fullmatch(r"[a-f0-9]{16}", nonce):
+        raise ValueError("Invalid command acknowledgement fixture nonce")
+    return (
+        f"[IO.File]::AppendAllText((Join-Path ([IO.Path]::GetTempPath()) 'acma-p3-ack-{nonce}.txt'), "
+        f"'P3-ACK-{nonce}' + [Environment]::NewLine)"
+    )
 
 
 def _has_complete_marker(text, marker):
@@ -110,6 +119,7 @@ class Console:
         self.acceptance = AcceptanceBudget(self.history)
         # 验收期的运行时覆盖（只存在于本进程，不写任何生产设置）
         self._acceptance_aux = None
+        self._command_ack_fixture = None
         from .goal_query import GoalQuery
         self.goal_query = GoalQuery(self.history, self.control, workspace='default')
         # 执行层 fencing：Worker 派发前、Bridge 决策写入前都查同一个租约。
@@ -131,6 +141,8 @@ class Console:
         self.worker_ready = False
         self.worker_error = None
         self.stopping = threading.Event()
+        self.qq_bridge = None
+        self.qq_reply_status = {'state': 'starting'}
         self.lock = threading.RLock()
         self.maintenance_lock=threading.RLock()
         from .bridge_install import Installer
@@ -170,6 +182,7 @@ class Console:
         except Exception as error:self.history.event(None,{'kind':'capture_recovery_failed','reason':str(error)[:1000]})
         def worker_loop():
             worker = Worker(self.control, GuestBackend(), host_control=True)
+            worker.command_start_fault = self._drop_fixture_command_ack
             self.worker = worker
             try:
                 worker.acquire()
@@ -233,6 +246,36 @@ class Console:
                     self.history.event(None,{'kind':'experience_worker_error','error_type':type(error).__name__});worked=False
                 if not worked:self.stopping.wait(2)
         threading.Thread(target=experience_loop,daemon=True,name='acma-experience-drafts').start()
+        def qq_bridge_loop():
+            from .qq_bridge import QqBridge, load_config
+            while not self.stopping.is_set():
+                config = load_config()
+                if not config.enabled:
+                    self.qq_bridge = None
+                    self.qq_reply_status = {'state': 'disabled', 'reason': config.error}
+                else:
+                    try:
+                        if self.qq_bridge is None or self.qq_bridge.config != config:
+                            self.qq_bridge = QqBridge(self.runtime, self, config=config, config_loader=load_config)
+                            self.qq_reply_status = {'state': 'starting'}
+                        result = self.qq_bridge.tick()
+                        blocked = next((item for item in result.get('results', [])
+                                        if item.get('state') in {'blocked', 'rejected'}), None)
+                        reason = (blocked or result).get('reason')
+                        last_reason = self.qq_reply_status.get('last_reason')
+                        if blocked or result['state'] == 'blocked':
+                            last_reason = reason
+                        elif result.get('results'):
+                            last_reason = None
+                        self.qq_reply_status = {
+                            'state': 'blocked' if blocked else result['state'],
+                            'reason': reason, 'last_reason': last_reason}
+                    except Exception as error:
+                        self.qq_reply_status = {'state': 'unavailable', 'reason': type(error).__name__}
+                        self.history.event(None, {'kind': 'qq_bridge_error', 'error_type': type(error).__name__,
+                                                  'reason': str(error)[:200]})
+                self.stopping.wait(2)
+        threading.Thread(target=qq_bridge_loop, daemon=True, name='acma-qq-bridge').start()
         self.reflection.start_loop()
 
     def _pending_actions(self, task):
@@ -1222,13 +1265,27 @@ class Console:
                 'controller_running': running, 'capacity': parallel_limit(self.history),
                 'actionable': claimable + deferred}
 
+    def _unknown_recovery_tasks(self):
+        with self.control.db() as db:
+            pending = {row[0] for row in db.execute("SELECT DISTINCT task_id FROM actions WHERE state='unknown'")}
+        if not pending:
+            return set()
+        with self.history.db() as db:
+            requested = {row[0] for row in db.execute(
+                "SELECT e.task_id FROM event_inbox e JOIN task_routes r ON r.task_id=e.task_id "
+                "WHERE e.generation=? AND e.state='received' AND e.type='web.continue' AND r.state='queued'",
+                (self.history.conversation_id,),
+            )}
+        return pending & requested
+
     def wake_if_idle(self, wait=False):
         """空闲唤醒：只在“有可执行工作 + 控制器允许 + 没有活跃决策循环”时推进一次。
 
         多个事件到达只会合并成一次调用，不会为每条事件启动一个循环。
         """
         work = self.pending_work()
-        if not work['controller_running'] or not work['actionable']:
+        recovery = self.control.mode() == 'unknown' and bool(self._unknown_recovery_tasks())
+        if (not work['controller_running'] and not recovery) or not work['actionable']:
             self._tick_timers()
             reason = 'no_actionable_work' if work['controller_running'] else 'controller_not_running'
             self._accept_observation('wake_declined', reason=reason, claimable=work['claimable'],
@@ -1954,8 +2011,33 @@ class Console:
                                         'steps': len(steps)})
         return outcome
 
+    def _drop_fixture_command_ack(self, action, arguments, reply):
+        scope = self._command_ack_fixture
+        if not scope or scope["used"] or not action or action["task_id"] != scope["task_id"]:
+            return None
+        if (arguments.get("script") != scope["script"] or arguments.get("command_api_version") != 2
+                or arguments.get("persistent") is not False or arguments.get("env") != {}):
+            return None
+        budget = self.acceptance.status()
+        if (not budget["active"] or budget.get("batch_id") != scope["batch_id"]
+                or budget["remaining_seconds"] <= 0):
+            return None
+        job = reply.get("command", {})
+        if (job.get("job_id") != action["id"] or job.get("state") != "starting"
+                or not reply.get("response_file") or not reply.get("request_id")):
+            return None
+        scope["used"] = True
+        audit = {"kind": "p3_command_ack_fault_injected", "batch_id": scope["batch_id"],
+                 "action_id": action["id"], "run_id": (action.get("identity") or {}).get("run_id"),
+                 "guest_job_id": job["job_id"], "guest_ack_state": job["state"],
+                 "transport_request_id": reply["request_id"], "raw_response_file": reply["response_file"]}
+        self.history.event(action["task_id"], audit)
+        return {"job_id": action["id"], "dispatched": True, "no_retry": True,
+                "error": "Controlled P3 fault: guest start acknowledgement withheld; query original job",
+                "fault_injection": audit}
+
     def arm_acceptance(self, goals, total_calls=8, seconds=300, *, samg4_fixture=False,
-                   coordinate_token_injection=None):
+                   coordinate_token_injection=None, command_ack_fault_nonce=None):
         """受保护入口：核对 → 两目标 → 原子写名单+预算 → 读回核对。
 
         要求：控制器暂停、无在途动作/运行/认领、没有已开启的验收。
@@ -1969,6 +2051,11 @@ class Console:
                 raise ValueError('coordinate_token_injection_requires_coordinate_fixture')
         if len(goals) != 2:
             raise ValueError('验收只允许两个目标：收到 %d 个' % len(goals))
+        command_script = None
+        if command_ack_fault_nonce is not None:
+            command_script = command_ack_fixture_script(command_ack_fault_nonce)
+            if samg4_fixture or command_script not in goals[0] or command_script in goals[1]:
+                raise ValueError("Command acknowledgement fixture must match the first acceptance goal only")
         with self.execution_lock:                       # 与 dispatch_once 互斥
             if self.control.mode() != 'paused':
                 raise ValueError('控制器未暂停（%s）；先把控制器暂停再开启验收' % self.control.mode())
@@ -2002,6 +2089,10 @@ class Console:
                     if samg4_fixture:
                         self._stage_samg4_fixture(goals, tasks,
                                    coordinate_token_injection=coordinate_token_injection)
+                    if command_script:
+                        self._command_ack_fixture = {"used": False, "task_id": tasks[0],
+                                                     "batch_id": verification["acceptance"]["batch_id"],
+                                                     "script": command_script}
                 except Exception:
                     # 只回滚本次自己开启的验收：先精确还原白名单与设置，再删掉这条
                     # 记录（预算从未消费），否则下一次 arm 会被"记录已存在"挡住。
@@ -2017,6 +2108,7 @@ class Console:
                             pass
                     self._discard_synthetic(tasks)
                     self._discard_samg4_fixture()
+                    self._command_ack_fixture = None
                     if previous_reflection is not None:
                         self.reflection.settings = previous_reflection
                     self._acceptance_aux = None
@@ -2105,6 +2197,7 @@ class Console:
                          if self.runtime.suspend_goal(task, 'acceptance_disarmed')]
             previous = (self._acceptance_aux or {}).get('reflection_settings')
             status = self.acceptance.close()
+            self._command_ack_fixture = None
             if previous is not None:
                 self.reflection.settings = previous
             self._acceptance_aux = None
@@ -2314,7 +2407,19 @@ class Console:
                     self.runtime.release_deferred_reason('ordinary_switch_paused')
                 except Exception:
                     pass
-            event=self.runtime.claim(self.dispatch_owner, only_tasks=claim_tasks)
+            if mode_now == 'unknown':
+                recovery_tasks = self._unknown_recovery_tasks()
+                if claim_tasks is not None:
+                    recovery_tasks &= claim_tasks
+                elif only_tasks is not None:
+                    recovery_tasks &= set(only_tasks)
+                if not recovery_tasks:
+                    return False
+                event = self.runtime.claim(self.dispatch_owner, only_tasks=recovery_tasks, event_type='web.continue')
+                if event:
+                    event['unknown_recovery_read_only'] = True
+            else:
+                event = self.runtime.claim(self.dispatch_owner, only_tasks=claim_tasks)
             if not event:
                 self._accept_observation('claim_none', mode=mode_now,
                                          candidates=list(claim_tasks or []) or None,
@@ -2508,6 +2613,7 @@ class Console:
             # run_task() 的路径则在这里补一次——没有 token 就不该有任何 Checkpoint 写入。
             token, ephemeral_lease = self._ensure_run_authority(identifier)
             bridge=ToolBridge(self.control,self.history,identifier,goal,self.settings)
+            bridge.unknown_recovery_read_only = bool(event.get('unknown_recovery_read_only'))
             bridge.injection_authority = self._injection_authority(bridge, identifier)
             bridge.task_id=identifier
             import threading as _threading, time as _time
@@ -2749,6 +2855,8 @@ class Console:
             result['completion_attribution']=report
             direct=result.get('state') in {'answered','ignored'}
             summary=result['answer'] if direct else render(report)
+            if result.get('state')=='answered' and result.get('source')=='direct_model_response':
+                result['model_reply_text'] = result['answer']
             self.history.event(identifier,{'kind':'authoritative_task_outcome','run_id':bridge.run_id,'report':report})
             try:
                 if ('model' in locals() and not direct and result['state']!='waiting_event'
@@ -2764,7 +2872,8 @@ class Console:
                         'system_sha256':hashlib.sha256(messages[0].text.encode('utf-8')).hexdigest(),'source':'task_pinned_soul'})
                     t=time.monotonic()
                     reply=summary_model.invoke(messages)
-                    summary=render(report,progress_from_model(reply.text))
+                    result['model_reply_text'] = progress_from_model(reply.text)
+                    summary=render(report,result['model_reply_text'])
                     self.history.event(identifier,{'kind':'task_summary','run_id':bridge.run_id,**persona,'seconds':round(time.monotonic()-t,3),'text':summary,'usage':reply.usage_metadata,'source':'model_progress_controller_outcome'})
             except Exception as error:
                 self.history.event(identifier,{'kind':'summary_fallback','reason':str(error)[:500],'text':summary})
@@ -2894,6 +3003,14 @@ class Console:
         self.history.event(None,{'kind':'settings_changed','sections':sections})
 
     def _command(self, command,target_task_id=None,version=None):
+        if command == 'resume_controller':
+            if not self.worker_ready or self.control.mode() != 'paused':
+                raise ValueError('控制器当前无法恢复，请刷新后重试')
+            if not self.active:
+                self.control.control('resume_requested')
+                self.runtime.control_event('resume', None)
+                return {'controller': self.control.mode()}
+            command = 'resume'
         current=self.active.task_id if self.active else None
         if current and target_task_id and current!=target_task_id:raise ValueError('控制操作目标不是当前活动任务')
         if current:self.runtime.ensure_task(current)
@@ -2974,6 +3091,7 @@ class AcceptanceArm(BaseModel):
     seconds: int = Field(default=300,ge=1,le=86400,strict=True)
     samg4_fixture: bool = Field(default=False)
     coordinate_token_injection: CoordinateTokenInjection | None = None
+    command_ack_fault_nonce: str | None = Field(default=None, pattern=r"^[a-f0-9]{16}$", strict=True)
 
 
 def model_loop_view(console):
@@ -3092,7 +3210,8 @@ def create_app(console=None, start_worker=True, token=None):
                                            samg4_fixture=body.samg4_fixture,
                                            coordinate_token_injection=(
                                                body.coordinate_token_injection.model_dump()
-                                               if body.coordinate_token_injection else None))
+                                               if body.coordinate_token_injection else None),
+                                           command_ack_fault_nonce=body.command_ack_fault_nonce)
         except ValueError as error: raise HTTPException(409, str(error))
 
     @app.post('/api/acceptance/disarm')
@@ -3113,6 +3232,31 @@ def create_app(console=None, start_worker=True, token=None):
         console.history.setting('thinking',value=value)
         console.settings_changed(['thinking'])
         return value
+
+    @app.get('/api/qq/reply-settings')
+    def qq_reply_settings():
+        from .qq_bridge import load_config
+        config = load_config()
+        enabled = config.enabled and config.auto_reply
+        status = console.qq_reply_status
+        if not enabled:
+            status = {'state': 'disabled', 'reason': config.error}
+        elif console.stopping.is_set() or not console.qq_bridge or console.qq_bridge.config != config:
+            status = {'state': 'starting' if not console.stopping.is_set() else 'unavailable'}
+        return {'enabled': enabled, 'accounts': list(config.authorized_accounts),
+                'contacts': config.contacts(), 'service': status}
+
+    @app.post('/api/qq/reply-settings')
+    def update_qq_reply_settings(body: dict):
+        from .qq_bridge import save_reply_settings
+        try:
+            with console.lock:
+                if 'accounts' in body and 'contacts' not in body:
+                    raise ValueError('请刷新控制台并按联系人填写 QQ 号和聊天名称。')
+                save_reply_settings(body.get('enabled'), body.get('contacts'))
+        except (ValueError, OSError) as error:
+            raise HTTPException(422, str(error))
+        return qq_reply_settings()
 
     @app.get('/api/preferences')
     def preferences():

@@ -125,6 +125,31 @@ try {
         [Console]::WriteLine(($reply | ConvertTo-Json -Depth 12 -Compress))
         exit 0
     }
+    if($request.op -eq 'maintenance_start'){
+        $id=[string]$request.install_id
+        if($id -notmatch '^[a-f0-9]{32}$'){throw 'Invalid installation id'}
+        $task=Get-ScheduledTask -TaskName 'ACMA-BridgeMaintenance' -ErrorAction SilentlyContinue
+        $reply=@{request_id=$requestId;vm_id=$config.vm_id;computer=$env:COMPUTERNAME;user_sid=$identity.User.Value;exit_code=0}
+        if(-not $task){$reply.requires_guest_elevation=$true}
+        else{
+            $folder=Join-Path $env:ProgramFiles 'ACMA\maintenance\pending'
+            $setup=Get-Content -LiteralPath (Join-Path $folder 'setup.json') -Raw -Encoding UTF8|ConvertFrom-Json
+            $expected='-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "'+(Join-Path $env:ProgramFiles 'ACMA\maintenance\run.ps1')+'"'
+            if($setup.id -cne $id -or $setup.binding.vm_id -cne $config.vm_id -or $setup.binding.guest_computer -cne $env:COMPUTERNAME -or @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ine (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -or $task.Actions[0].Arguments -cne $expected){throw 'Protected maintenance identity/action differs'}
+            $journal=Join-Path $folder ('result-'+$id+'.json')
+            $marker=Join-Path $folder ('launch-'+$id+'.json')
+            if(Test-Path -LiteralPath $journal){$reply.already_completed=$true}
+            elseif(Test-Path -LiteralPath $marker){$reply.already_requested=$true}
+            elseif($task.State -eq 'Running'){throw 'Previous maintenance task is still running; not started'}
+            else{
+                $stream=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+                try{$bytes=$utf8.GetBytes('{"requested":true}');$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+                Start-ScheduledTask -TaskName 'ACMA-BridgeMaintenance'
+                $reply.maintenance_requested=$true
+            }
+        }
+        [Console]::WriteLine(($reply|ConvertTo-Json -Compress));exit 0
+    }
     if($request.op -eq 'command_capabilities'){
         $version=1
         if(([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'command-worker.ps1'))).Contains('ACMA_COMMAND_API=2') -and ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'command-runner.cs'))).Contains('ACMA_COMMAND_API=2')){$version=2}
@@ -184,12 +209,22 @@ try {
                 $job=[IO.File]::ReadAllText((Join-Path $jobDir 'result.json'),$utf8)|ConvertFrom-Json
             }else{
                 $workerState=[IO.File]::ReadAllText((Join-Path $jobDir 'worker.json'),$utf8)|ConvertFrom-Json
-                if($workerState.task_name){
+                if($workerState.boot_id -and $workerState.boot_id -ne ([DateTime](Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUniversalTime().Ticks){
+                    $job=@{job_id=$jobId;state='stopped';exit_confirmed=$true;tree_terminated=$true;reason='Guest rebooted; old process not resumed';computer=$env:COMPUTERNAME;user_sid=$identity.User.Value;observed_at=[DateTimeOffset]::Now.ToString('o')}
+                    $resultPath=Join-Path $jobDir 'result.json'
+                    $tempResult=Join-Path $jobDir ('result.reboot.'+[guid]::NewGuid().ToString('N')+'.tmp')
+                    try{
+                        [IO.File]::WriteAllText($tempResult,($job|ConvertTo-Json -Compress),$utf8)
+                        try{[IO.File]::Move($tempResult,$resultPath)}
+                        catch [IO.IOException]{if(-not [IO.File]::Exists($resultPath)){throw}}
+                    }finally{
+                        [IO.File]::Delete($tempResult)
+                    }
+                }elseif($workerState.task_name){
                     $task=Get-ScheduledTask -TaskName $workerState.task_name -ErrorAction SilentlyContinue
                     $taskInfo=Get-ScheduledTaskInfo -TaskName $workerState.task_name -ErrorAction SilentlyContinue
                     $recent=($workerState.requested_utc -and ([DateTime]::UtcNow-[DateTime]::Parse($workerState.requested_utc)).TotalSeconds -lt 15)
                     $job=@{job_id=$jobId;state=$(if($task.State -eq 'Running'){'running'}elseif($recent -or $taskInfo.LastRunTime.Year -lt 2000){'starting'}else{'unknown'});exit_confirmed=$false;task_result=$taskInfo.LastTaskResult}
-                    if($workerState.boot_id -and $workerState.boot_id -ne ([DateTime](Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUniversalTime().Ticks){$job=@{job_id=$jobId;state='stopped';exit_confirmed=$true;tree_terminated=$true;reason='Guest rebooted; old process not resumed';computer=$env:COMPUTERNAME;user_sid=$identity.User.Value}}
                 }else{
                     $job=@{job_id=$jobId;state='unknown';exit_confirmed=$false;reason='legacy detached worker returned no result; no retry'}
                 }

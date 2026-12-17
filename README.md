@@ -4,6 +4,8 @@
 
 ## 中文
 
+本版增加 QQ 消息接收与白名单回复、定期邮件摘要、任务时间线及原生执行与视觉定位测试夹具。QQ 桥和自动回复默认关闭，示例白名单为空。请将 SMTP 凭据保存在仓库外。网络更新与回退脚本（文件名含 1217）使用示例身份、地址及哈希，仅供审阅和离线测试。部署前须重新核验绑定与各文件哈希。回退演练恢复文件并读回校验，旧代码不运行。
+
 ACMA 是面向 Windows 宿主机与 Windows 虚拟机的实验性本地 Agent。React 路线图与单一对话、Electron 桌面窗口、Deep Agents 任务编排、命令行/桌面双路径执行共用同一套任务和证据状态。
 
 - 事件驱动任务队列、里程碑和证据/截图关联，暂停、结束及预算到期后询问继续。
@@ -57,6 +59,8 @@ npm test
 命令可能有副作用，超时或unknown后先核对原回执，不自动重发；命令工作目录不是权限沙箱。桌面应用只连接本机服务，不开放任意宿主Shell。请勿把本机服务暴露到公网。
 
 ## English
+
+This release adds QQ ingestion and allowlisted replies, scheduled email digests, a task timeline and native execution and visual grounding fixtures. The QQ bridge and automatic replies are disabled by default with an empty allowlist. Keep SMTP credentials outside the repository. Network update and rollback scripts marked 1217 use example identities, addresses and pins. Review bindings and regenerate all file pins before deployment. The drill restores and checks files without executing the old code.
 
 ACMA is an experimental local agent for a Windows host and Windows guest VM. It combines a React workflow map and continuous conversation, an Electron desktop window, Deep Agents orchestration, and shared command/desktop execution evidence.
 

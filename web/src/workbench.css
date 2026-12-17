@@ -239,6 +239,7 @@
 .handoff-target { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .handoff-target > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .handoff-target b { color: var(--active-ink); }
+.handoff-target > .handoff-status { flex-shrink: 0; }
 @media (max-width: 700px) {
   .samg-app > .workbench {
     grid-template-columns: minmax(0, 1fr);
@@ -254,4 +255,15 @@
   .workbench-header h1 { font-size: 15px; }
   .workbench-header .connection > span, .workbench-header .acma-brand { display: none; }
   .workbench-header .pause-button { padding-inline: 7px; }
+}
+.qq-reply-whitelist {
+  margin: 0 0 1rem;
+  padding: .75rem;
+  min-width: 0;
+}
+
+.qq-reply-contact {
+  margin: 0 0 .75rem;
+  padding: .65rem;
+  min-width: 0;
 }

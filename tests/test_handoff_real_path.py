@@ -445,9 +445,12 @@ class RealStartHarnessTests(unittest.TestCase):
 ,
                 self.goal_b: self.desktop_script(self.goal_b)}
             self.submit_and_resume([self.goal_a, self.goal_b], calls=20)
+            # settle 落库后，包装器还要等 _perform_switch 返回并独立回读令牌。
+            # 共用原等待上限，先等两份观测到齐，再分别断言成功与增量。
             self.assertTrue(self.wait_for(
-                lambda: any(r['settled'] == 1 for r in self.switches()), 60),
-                'A→B 未结算：%r（seen=%r）' % (self.switches(), seen))
+                lambda: any('switch' in item for item in seen)
+                and any(r['settled'] == 1 for r in self.switches()), 60),
+                'A→B 结算或调用回读缺失：%r（seen=%r）' % (self.switches(), seen))
             self.assertTrue(seen, 'validator 从未被调用')
             first = seen[0]
             self.assertIsNotNone(first['row'], 'validator 没拿到真实 switch row')

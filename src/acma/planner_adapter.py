@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 
 from .planner_gate import GATE
+from .p3_state import STEP_ID_PATTERN
 
 SYSTEM_PREFIX = ('你是任务规划器。只输出 JSON：{"steps":[{"id","title","estimated_cost","depends_on"}]}。'
+                 f'每个步骤 id 必须匹配 {STEP_ID_PATTERN}，例如 read-time；依赖项使用对应步骤 id。'
                  '不要输出解释、不要调用工具、不要引用历史对话或截图。')
 
 PLANNER_TIMEOUT = 30.0
@@ -231,7 +233,7 @@ class SdkPlannerAdapter(ProviderPlannerAdapter):
 
 # ---- 真实 provider 入口（复用项目现有工厂，默认不启用） ----
 
-SUPPORTED_REASONING = {'deepseek', 'openai', 'qwen', 'llamacpp'}
+SUPPORTED_REASONING = {'none', 'deepseek', 'openai', 'qwen', 'llamacpp'}
 
 
 def capped_profile(config):
@@ -258,7 +260,7 @@ def _default_factory(history):
     不绑定工具、不共享主执行 superstep；`create_model` 已把 `max_retries=0`、`timeout`、
     `max_tokens` 与 `parallel_tool_calls=False` 落到客户端。未知 provider ⇒ fail closed。
     """
-    from .model_providers import active_config
+    from .model_providers import OPENCODE_GO_PRESET, active_config, session_id
     from .provider_native import create_model
     from .provider_native import configure_model
 
@@ -266,7 +268,8 @@ def _default_factory(history):
     reasoning = config.get('reasoning')
     if reasoning not in SUPPORTED_REASONING:
         raise AdapterUnavailable('provider_unsupported:%s' % reasoning)
-    base = create_model(capped_profile(config))
+    session = session_id(history, 'planner') if config.get('preset') == OPENCODE_GO_PRESET else None
+    base = create_model(capped_profile(config), session=session)
     # 用项目既有的 configure_model 施加**规划专用**上界：
     # timeout = min(profile.timeout_seconds, 规划 30s)，max_tokens <= 700；
     # max_retries 已在 create_model 里固定为 0；思考默认关闭（与主执行策略一致的"辅助模型"口径）。

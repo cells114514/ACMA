@@ -12,6 +12,7 @@ import time
 import uuid
 
 from .control import ROOT, VM_ID, now
+from .model_loop import exited_process_evidence, process_started_at
 from .vm_binding import runtime_path
 
 READ = {'vm_status', 'vm_list_checkpoints', 'vm_operation_status'}
@@ -62,11 +63,28 @@ class VMTools:
         request,output=self.paths(identifier)
         if not request.is_file():raise ValueError('Unknown VM operation ID')
         original=json.loads(request.read_text(encoding='utf-8'))
-        if output.is_file():return {**json.loads(output.read_text(encoding='utf-8-sig')),**({'identity':original['identity']} if original.get('identity') else {})}
-        return {'operation_id':identifier,'vm_id':VM_ID,'tool':original['tool'],**({'identity':original['identity']} if original.get('identity') else {}),
-                'state':'running' if original.get('launched') else 'unknown',
-                'started_at':original['started_at'],'retry_action':False,
-                'instruction':'只查询本operation_id；无终态回执时禁止重复派发，进程退出也不证明操作未发生。'}
+        identity = {'identity': original['identity']} if original.get('identity') else {}
+        launched = original.get('launched', False)
+        worker_state = 'unknown'
+        if launched and not output.is_file():
+            pid = original.get('pid')
+            worker_state = exited_process_evidence(pid)
+            original_start = original.get('worker_started_at')
+            if worker_state == 'alive' and original_start is not None:
+                current_start = process_started_at(pid)
+                if current_start is None:
+                    worker_state = 'unknown'
+                elif current_start != original_start:
+                    worker_state = 'exited'
+        # The worker can publish the terminal receipt while its PID is checked.
+        if output.is_file():
+            return {**json.loads(output.read_text(encoding='utf-8-sig')), **identity}
+        return {
+            'operation_id': identifier, 'vm_id': VM_ID, 'tool': original['tool'], **identity,
+            'state': 'running' if worker_state == 'alive' else 'unknown',
+            'worker_state': worker_state, 'started_at': original['started_at'], 'retry_action': False,
+            'instruction': '只查询本operation_id；无终态回执时禁止重复派发。若进程已退出，请用独立vm_status核对当前状态并交维护人员对账，进程退出也不证明操作未发生。',
+        }
 
     def wait_status(self, identifier, wait_guard=None, seconds=20):
         started=time.monotonic()
@@ -112,6 +130,8 @@ class VMTools:
                 result={'operation_id':identifier,'vm_id':VM_ID,'state':'refused','dispatched':False,'error':str(error)}
                 output.write_text(json.dumps(result),encoding='utf-8');return result
             payload.update(launched=True,pid=process.pid)
+            if os.name == 'nt':
+                payload['worker_started_at'] = process_started_at(process.pid)
             temporary=request.with_suffix('.tmp')
             temporary.write_text(json.dumps(payload,ensure_ascii=False),encoding='utf-8')
             os.replace(temporary,request)

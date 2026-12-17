@@ -306,6 +306,11 @@ class NoReplayTests(Base):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_numeric_id_is_rejected_before_create_plan(self):
+        from acma.candidate_planner import validate_candidate
+        with self.assertRaisesRegex(PlanningError, '^candidate_step_id_invalid$'):
+            validate_candidate({'steps': [{'id': '1', 'title': 'Read guest time'}]})
+
     def test_cycle_rejected(self):
         with self.assertRaises(PlanningError):
             from acma.candidate_planner import validate_candidate

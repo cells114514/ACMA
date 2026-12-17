@@ -19,3 +19,4 @@ desktop/node_modules/
 *.vhdx
 *.avhdx
 *.iso
+/SMTP.txt

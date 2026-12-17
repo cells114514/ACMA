@@ -58,6 +58,11 @@ def refresh(remote, config, path=None, inventory_reader=None):
     before = path.read_bytes()
     if json.loads(before.decode('utf-8-sig')) != config:
         raise ValueError('Connection changed concurrently; reload before discovery')
+    if config.get('network_mode') == 'internal_static':
+        if (config['host_address'], config['address']) != ('192.168.250.1', '192.168.250.2'):
+            raise ValueError('Fixed control link address mismatch')
+        remote.request(config, 'health', health_timeout=6)
+        return config, {'status': 'internal_static_verified', 'discovery_available': False}
     try:
         inventory = (inventory_reader or windows_inventory)()
     except (OSError, ValueError, subprocess.SubprocessError):

@@ -202,6 +202,28 @@ def build(task,records,artifacts,limit=180):
         for step in steps:
             if step['id'] not in children and step['status']!='replaced':edge(tails[step['id']],outcome,'assessment','任务核验/停止')
         if not steps:edge('goal',outcome,'assessment','停止记录')
+    if task.get('qq'):
+        qq = task['qq']
+        tail = 'outcome' if 'outcome' in ids else 'goal'
+        for i, stage in enumerate(qq['stages']):
+            if stage['title'] == '模型任务' and 'outcome' in ids:
+                result = next(n for n in nodes if n['id'] == 'outcome')
+                result.update(title='模型任务结果', event_time=stage['at'], seconds=stage['seconds'])
+                continue
+            actions = stage.get('actions', [])
+            final = i == len(qq['stages']) - 1
+            qq_status = {'replied':'confirmed', 'reply_unknown':'unknown', 'reply_blocked':'blocked',
+                      'reply_skipped':'ignored'}.get(qq['state'], 'pending') if final else 'recorded'
+            item = node('qq:'+str(i), 'assessment' if final else 'observation', stage['title'],
+                        source='QQ 事件与动作账本', event_time=stage['at'], status=qq_status,
+                        summary=('共 %d 个动作' % len(actions)) if actions else stage.get('detail',''),
+                        detail=' '.join(a['label']+' '+a['state']+' '+a['action_id'] for a in actions),
+                        **({'seconds':stage['seconds']} if stage.get('seconds') is not None else {}))
+            if stage['title'] == 'QQ 收件至任务提交':
+                edge(item, 'goal', 'evidence', '提交任务')
+            else:
+                edge(tail, item, 'assessment', 'QQ 回复')
+                tail = item
     edges=[e for e in edges if e['source'] in ids and e['target'] in ids]
     # A later supplemental observation cannot be drawn as the cause of an
     # earlier dependent action. Keep its evidence ID but omit cyclic arrows.

@@ -148,6 +148,12 @@ class ToolBridge:
         self.operation_step_id=None
         self.engine = PlannedSession(control, SimpleNamespace(vision=True, complete_with_images=True),
                                      self.emit, task_id, request_settings=settings)
+        from . import visual_grounding, native_fixture
+        self.grounding_requests = set()
+        if history.setting('visual_grounding_profile'):
+            self.engine.tool_library.definitions[visual_grounding.TOOL] = visual_grounding.definition()
+        if history.setting('native_fixture_sha256'):
+            self.engine.tool_library.definitions[native_fixture.TOOL] = native_fixture.definition()
         self.engine.user_requests = [goal]
         self.engine.request_count = 0
         from .console_settings import task_budget, task_budget_calls
@@ -867,7 +873,11 @@ class ToolBridge:
         outstanding=pending(self.control)
         if outstanding:self.recovery_pending=True
         recovery_metadata={'inspect_pending_actions','reconcile_action','create_plan','request_planning','update_plan_step','describe_tool','history_search','history_recall','history_read','search_skills','report_skill_issue','ask_human','reply_with_screenshots','wait_for_event','route_event','command_cancel','shell_stop'}
-        diagnostic_read = name in READ | VM_READ | {'command_status'} or name in recovery_metadata or (name=='run_command' and args.get('operation') in {'read_text','list_files'})
+        diagnostic_read = name in READ | VM_READ | {'command_status','locate_visual_element'} or name in recovery_metadata or (name=='run_command' and args.get('operation') in {'read_text','list_files'})
+        if getattr(self, 'unknown_recovery_read_only', False) and (
+            not diagnostic_read or name in {'shell_stop', 'command_cancel'}
+        ):
+            raise ValueError('未决结果续接只允许读取和对账；禁止新变更')
         if outstanding and not diagnostic_read:
             raise ValueError('先核对pending_actions；新任务已接收，但未决动作处理前只读，不派发变更或完成声明')
         initial_metadata=not self.runtime_started and not e.contract and name in {'create_plan','describe_tool','history_search','history_recall','history_read','search_skills','inspect_pending_actions','reply_with_screenshots','route_event'}
@@ -1051,7 +1061,7 @@ class ToolBridge:
         if not definition or name in {'set_value','get_focus_state'}:
             raise ValueError('该工具未接入或已停用')
         validate_json(args, definition['parameters'])
-        _readonly = (name in READ or name in VM_READ
+        _readonly = (name in READ or name in VM_READ or name=='locate_visual_element'
                      or name in {'shell_status', 'command_status'})
         if not _readonly and name == 'run_command':
             _readonly = isinstance(args, dict) and args.get('operation') in {
@@ -1070,6 +1080,29 @@ class ToolBridge:
             self.action_context(name,args,action_context)
         from .guest_commands import GuestCommands
         commands=GuestCommands(self)
+        if name=='locate_visual_element':
+            return self.record(name,args,self.locate_visual(args))
+        if name=='apply_native_write_fixture':
+            from .application_policy import check_app, launch_name
+            from .native_fixture import EXE, command
+            if mode!='running' or self.vm_tools.pending() or self.needs_observation:
+                raise ValueError('先核对控制器、客户机状态及未决动作')
+            check_app(launch_name(EXE))
+            script=command(args['pid'],self.history.setting('native_fixture_sha256'))
+            with self.control.db() as db:
+                prior=db.execute("SELECT id FROM actions WHERE task_id=? AND json_extract(spec,'$.script')=? LIMIT 1",
+                                 (self.task_id,script)).fetchone()
+            if prior:
+                return self.record(name,args,{'state':'refused','action_id':prior[0],'action_dispatched':False,
+                    'instruction':'请查询原动作并独立回读，禁止重复提交'})
+            e.agent.invalidate_references()
+            self.control.bump_gui_epoch()
+            self.command_mode=True
+            self.vm_used=False
+            result=commands.run({'command':script,'timeout_seconds':15,'wait_seconds':10})
+            self.dispatch_count+=1
+            return self.record(name,args,{**result,'adapter':'acma-native-write-fixture-v1',
+                'verification':{'status':'unknown','instruction':'独立读取同一夹具窗口核验预期标题'}})
         if name in {'shell_start','shell_status','shell_stop'} or name=='run_command' and 'command' in args or name in {'command_status','command_cancel'} and commands.generic(args['action_id']):
             if self.vm_tools.pending() and name not in {'shell_status','command_status'}:raise ValueError('先核对虚拟机生命周期回执，不并发派发客户机命令')
             if name not in {'shell_status','command_status'} and mode!='running' and not (mode=='unknown' and name in {'shell_stop','command_cancel'}):raise ValueError('控制器未运行，不派发新命令或停止请求')
@@ -1131,6 +1164,41 @@ class ToolBridge:
         if e.pending_diagnostic_image and not result.get('image_path'):
             self.register_capture(e.pending_diagnostic_image['image_path'],'diagnostic')
         return self.record(name,args,result)
+
+    def locate_visual(self,args):
+        from .control import ROOT
+        from .model_providers import session_id, state
+        from .visual_grounding import locate
+        capture=args['capture']
+        selected=self.history.setting('visual_grounding_profile')
+        profile=next((p for p in state(self.history)['profiles'] if p['id']==selected and p['vision']),None)
+        if not profile:
+            return {'status':'unavailable','capture':capture,'candidates':[],'action_dispatched':False}
+        agent=self.engine.agent
+        record=agent.capture_records.get(capture)
+        if not record:
+            return {'status':'stale','capture':capture,'candidates':[],'action_dispatched':False}
+        row=self.control.get(capture)
+        result=row.get('result') or {}
+        observed_epoch=result.get('observed_gui_epoch')
+        epoch=self.engine.control_epoch()
+        def fresh():
+            return (row.get('task_id')==self.task_id and row.get('state')=='succeeded'
+                    and (not self.identity_enabled or (row.get('identity') or {}).get('run_id')==self.run_id)
+                    and observed_epoch is not None and self.control.gui_epoch()==observed_epoch
+                    and (agent.current_capture or {}).get('capture')==capture
+                    and 0<=time.monotonic()-record['time']<=30 and self.remaining()>0
+                    and not self.cancelled.is_set() and self.control.mode()=='running'
+                    and self.engine.control_epoch()==epoch)
+        if not fresh():
+            return {'status':'stale','capture':capture,'candidates':[],'action_dispatched':False}
+        key=(capture,args['target'],tuple(args.get('region',[])))
+        if key in self.grounding_requests or len(self.grounding_requests)>=4 or self.remaining()<2:
+            return {'status':'budget_or_duplicate','capture':capture,'candidates':[],'action_dispatched':False}
+        self.grounding_requests.add(key)
+        profile={**profile,'timeout_seconds':max(1,min(profile['timeout_seconds'],12,int(self.remaining())))}
+        return locate(record,capture,args['target'],profile,session_id(self.history,'grounding'),
+                      ROOT/'runtime/p1-control/views',fresh,region=args.get('region'))
 
     def finish_vm(self, args):
         """Same-conversation model review of host evidence, also when guest is Off."""

@@ -52,7 +52,7 @@ function Write-JsonAtomic([string]$Path, $Value, [int]$Depth = 8) {
     $temp = Join-Path $folder ('.{0}.{1}.tmp' -f [IO.Path]::GetFileName($target), [guid]::NewGuid().ToString('N'))
     [IO.File]::WriteAllText($temp, $text, $utf8)
     try {
-        if (Test-Path -LiteralPath $target) { [IO.File]::Replace($temp, $target, $null) }
+        if (Test-Path -LiteralPath $target) { [IO.File]::Replace($temp, $target, [System.Management.Automation.Language.NullString]::Value) }
         else { [IO.File]::Move($temp, $target) }
     } finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
@@ -207,8 +207,10 @@ function Repair-NetworkBinding([string]$Reason) {
         $line = Get-ExactKeyLine (Get-KeyLine $original)
         if ((Get-KeyFingerprint $line) -cne $pinnedKeyFingerprint) { throw 'Dedicated key fingerprint differs from the pin.' }
         $network = Get-Network ''
+        # The verified key still names the previous host until both writes succeed.
+        $priorHost = [regex]::Match($line, 'from="([0-9.]+)"').Groups[1].Value
         $config = @{vm_id=$binding.vm_id; adapter_guid=$network.adapter_guid;
-            key_template_hash=(Get-KeyTemplateHash $line); last_host=$network.gateway; service_attempt_boot=''}
+            key_template_hash=(Get-KeyTemplateHash $line); last_host=$priorHost; service_attempt_boot=''}
         $shaBefore = $null; $backupLabel = $null
         if (Test-Path -LiteralPath $configPath) {
             $shaBefore = Sha256Hex ([IO.File]::ReadAllBytes($configPath))
@@ -237,7 +239,7 @@ function Repair-NetworkBinding([string]$Reason) {
             throw ('Rebuilt binding readback failed; do not retry: ' + $_.Exception.GetType().Name)
         }
         if ([string]$readback.vm_id -cne $binding.vm_id -or [string]$readback.adapter_guid -cne $network.adapter_guid -or
-            [string]$readback.key_template_hash -cne $config.key_template_hash -or [string]$readback.last_host -cne $network.gateway) {
+            [string]$readback.key_template_hash -cne $config.key_template_hash -or [string]$readback.last_host -cne $priorHost) {
             $record.repair=@{reason=$Reason; backup=$backupLabel; sha256_before=$shaBefore; readback='differs'; written_unverified=$true}
             throw 'Rebuilt binding readback differs; do not retry.'
         }
@@ -304,10 +306,58 @@ if ($DiagnoseOnly) {
     exit 0
 }
 
+function Get-AcmaUpdateState {
+    # IsBusy is the Windows Update Agent installation/uninstallation signal.
+    # MoUsoCoreWorker can remain alive while idle; its presence is diagnostic only.
+    $installer = $null
+    try {
+        try {
+            $installer = New-Object -ComObject Microsoft.Update.Installer -ErrorAction Stop
+            $busy = $installer.IsBusy
+        } catch {
+            $busy = $null
+        }
+        if ($busy -isnot [bool]) {
+            # A disabled update agent may expose no IsBusy value. Require
+            # independent service evidence and no setup or servicing workers.
+            $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='wuauserv'" -ErrorAction Stop
+            if ($service.StartMode -ne 'Disabled' -or $service.State -ne 'Stopped') {
+                throw 'Windows Update status unavailable; maintenance deferred'
+            }
+            $workers = @(Get-Process -ErrorAction Stop | Where-Object ProcessName -in @('SetupHost','TiWorker','MoUsoCoreWorker'))
+            $blocking = @($workers | Where-Object ProcessName -in @('SetupHost','TiWorker'))
+            return @{
+                active = ($blocking.Count -gt 0)
+                wua_busy = $null
+                service_disabled_and_stopped = $true
+                processes = @($workers.ProcessName)
+            }
+        }
+        $processes=@(Get-Process -Name SetupHost,TiWorker,MoUsoCoreWorker -ErrorAction SilentlyContinue)
+        $servicing=@($processes|Where-Object ProcessName -eq 'TiWorker')
+        $activeServicing=$false
+        if($servicing.Count){
+            $before=@{}
+            foreach($p in $servicing){if($null -eq $p.CPU){throw 'Cannot inspect servicing activity; installation deferred'};$before[$p.Id]=[double]$p.CPU}
+            Start-Sleep -Seconds 2
+            foreach($p in @(Get-Process -Name TiWorker -ErrorAction SilentlyContinue)){
+                if($null -eq $p.CPU){throw 'Cannot inspect servicing activity; installation deferred'}
+                if(-not $before.ContainsKey($p.Id) -or ([double]$p.CPU-$before[$p.Id]) -gt 0.02){$activeServicing=$true}
+            }
+        }
+        $sample=$installer.IsBusy
+        if($sample -isnot [bool]){throw 'Windows Update status unavailable; maintenance deferred'}
+        $busy=$busy -or $sample
+        $setupActive=@($processes|Where-Object ProcessName -eq 'SetupHost').Count -gt 0
+        return @{active=($busy -or $setupActive -or $activeServicing);wua_busy=$busy;setup_host=$setupActive;servicing_cpu_active=$activeServicing;processes=@($processes.ProcessName)}
+    }finally{if($null -ne $installer -and [Runtime.InteropServices.Marshal]::IsComObject($installer)){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)}}
+}
+
 if ($Install) {
     $phase = 'install_preconditions'
     if ($env:USERNAME -cne 'guestuser') { throw 'Install once from the guestuser administrator desktop.' }
-    if (@(Get-Process SetupHost,TiWorker,MoUsoCoreWorker -ErrorAction SilentlyContinue).Count) { throw 'Windows update active; installation left unchanged.' }
+    $record.update_state = Get-AcmaUpdateState
+    if ($record.update_state.active) { throw 'Windows update active; installation left unchanged.' }
     $phase = 'network_discovery'
     $network = Get-Network ''
     $phase = 'key_and_task_validation'
@@ -346,7 +396,8 @@ if ($Install) {
 $phase = 'maintain_network'
 $record = @{time=[DateTimeOffset]::Now.ToString('o'); completed=$false; desktop_input=$false; phase=$phase}
 try {
-    if (@(Get-Process SetupHost,TiWorker,MoUsoCoreWorker -ErrorAction SilentlyContinue).Count) { throw 'Windows update active; no repair attempted.' }
+    $record.update_state = Get-AcmaUpdateState
+    if ($record.update_state.active) { throw 'Windows update active; no repair attempted.' }
     $config = $null
     $repairReason = $null
     try { $config = Read-JsonFile $configPath 'maintain_network' }

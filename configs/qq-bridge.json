@@ -1,0 +1,14 @@
+{
+  "enabled": false,
+  "auto_wake": false,
+  "inspect_only": false,
+  "inspect_after_generation": 0,
+  "inspect_tray_target": null,
+  "auto_execute": false,
+  "auto_reply": false,
+  "authorized_accounts": [],
+  "authorized_nicks": [],
+  "reply_prefix": "[ACMA] ",
+  "app": "QQ.exe",
+  "queue_timeout_seconds": 45
+}

@@ -15,7 +15,7 @@ OPENCODE_GO_PRESET='opencode-go'
 OPENCODE_GO_BASE_URL='https://opencode.ai/inference/go/openai/v1'
 OPENCODE_GO_MODELS_URL='https://opencode.ai/inference/go/v1/models'
 OPENCODE_GO_USER_AGENT='ACMA/'+__version__
-OPENCODE_GO_SESSION_SCOPES=frozenset({'main','skills','memory','test'})
+OPENCODE_GO_SESSION_SCOPES=frozenset({'main','skills','memory','planner','grounding','test'})
 # Capability metadata copied from the public Go catalogue on 2026-11-19.
 # Reasoning stays opt-in ("none") because the Go gateway's translation of a
 # model-specific thinking parameter is not verified without a paid request.

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from .control import now
 
+STEP_ID_PATTERN = r'[A-Za-z][A-Za-z0-9_-]{0,39}'
+
 
 class PlanState:
     def __init__(self,path,task_id):
@@ -23,7 +25,7 @@ class PlanState:
     def validate_steps(steps):
         if not isinstance(steps,list) or not 1<=len(steps)<=16:raise ValueError('Plan needs 1..16 steps')
         ids=[s.get('id') for s in steps]
-        if any(not isinstance(i,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,39}',i) for i in ids) or len(set(ids))!=len(ids):raise ValueError('Unique stable step IDs required')
+        if any(not isinstance(i,str) or not re.fullmatch(STEP_ID_PATTERN,i) for i in ids) or len(set(ids))!=len(ids):raise ValueError('Unique stable step IDs required')
         for s in steps:
             if not {'id','title','entry_condition','completion_condition','depends_on'}<=set(s) or set(s)-{'id','title','entry_condition','completion_condition','depends_on','status','evidence_ids','reason','thinking'}:raise ValueError('Invalid step fields')
             if s.get('thinking','inherit') not in {'inherit','none','low','high','max'}:raise ValueError('Invalid step thinking strength')

@@ -123,6 +123,14 @@ class RepairFixtureTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-1200:])
         return json.loads(result.stdout.strip())
 
+    def test_rebuild_preserves_prior_source_until_network_readback(self):
+        previous = '10.48.96.1'
+        self.authorized.write_text(exact_line(self.transport, gateway=previous), encoding='utf-8')
+        payload = self.run_repair()
+        self.assertEqual(payload['result'], 'repaired', payload)
+        self.assertEqual(payload['last_host'], previous)
+        self.assertEqual(json.loads(self.config.read_text())['last_host'], previous)
+
     def test_repair_rebuilds_from_verified_evidence_and_keeps_invalid_bytes(self):
         payload = self.run_repair()
         self.assertEqual(payload['result'], 'repaired', payload)

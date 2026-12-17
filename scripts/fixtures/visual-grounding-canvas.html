@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>ACMA P4 Canvas Grounding</title>
+<style>
+  body { margin: 0; background: white; }
+  canvas { display: block; }
+</style>
+<canvas id="scene" width="420" height="210" aria-hidden="true"></canvas>
+<script>
+  const scene = document.getElementById('scene');
+  const context = scene.getContext('2d');
+  context.fillStyle = '#17386e';
+  context.fillRect(54, 76, 158, 46);
+  context.fillStyle = '#fff';
+  context.font = '18px sans-serif';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.fillText('应用测试变更', 133, 99);
+</script>
+</html>
