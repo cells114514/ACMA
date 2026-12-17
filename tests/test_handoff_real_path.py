@@ -1035,10 +1035,17 @@ class RealStartHarnessTests(unittest.TestCase):
             except Exception:
                 return {}
 
-        released = [row for row in release_rows
-                    if str(row.get('kind')) == 'released'
-                    and _data(row).get('fencing_token') == token]
+        # Settlement can precede final lease release. Observe the same generation.
+        def release_seen():
+            nonlocal release_rows, status
+            with self.history.db() as db:
+                release_rows = [dict(r) for r in db.execute(
+                    'SELECT * FROM model_loop_events ORDER BY seq DESC LIMIT 20')]
+            status = self.console.model_loop.status()
+            return any(row.get('kind') == 'released'
+                       and _data(row).get('fencing_token') == token for row in release_rows)
 
+        released = self.wait_for(release_seen, timeout=10)
         self.assertTrue(released, {'token': token, 'events': release_rows[:5], 'status': status})
         self.assertIsNone(status.get('owner_id') or status.get('owner'), status)
         self.assertEqual(str(status.get('state')), 'free', status)

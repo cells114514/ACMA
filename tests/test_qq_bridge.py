@@ -27,6 +27,7 @@ NICK = '张三'
 PREVIEW = '请帮我看下磁盘'
 BODY = '你好，' + PREVIEW + '还剩多少空间'
 AT = now()
+_DEFAULT_TIME = object()
 VM = '00000000-0000-0000-0000-000000000001'
 
 
@@ -112,9 +113,11 @@ class FakeConsole:
         return task_id
 
 
-def element_tree(*, account=ACCOUNT, nick=NICK, msg_id='msg-1', at=AT, body=BODY,
+def element_tree(*, account=ACCOUNT, nick=NICK, msg_id='msg-1', at=_DEFAULT_TIME, body=BODY,
                  outgoing=False, input_present=True, cached=False, complete=True,
                  name_b64=False):
+    if at is _DEFAULT_TIME:
+        at = AT
     header = {'role': 'Text', 'depth': 1, 'account': account}
     if name_b64:
         header['name_b64'] = base64.b64encode(nick.encode('utf-8')).decode('ascii')
@@ -131,6 +134,8 @@ def element_tree(*, account=ACCOUNT, nick=NICK, msg_id='msg-1', at=AT, body=BODY
 
 class Harness(unittest.TestCase):
     def setUp(self):
+        global AT
+        AT = now()  # Discovery can precede execution by more than the notification TTL.
         self.tmp = tempfile.TemporaryDirectory()
         self.history = ConversationStore(Path(self.tmp.name))
         self.runtime = EventRuntime(self.history)
@@ -151,7 +156,9 @@ class Harness(unittest.TestCase):
         return QqBridge(self.runtime, self.console, config=self.config(**overrides),
                         sleeper=lambda: None)
 
-    def ingest(self, source_id='s-1', channel='toast', preview=PREVIEW, at=AT):
+    def ingest(self, source_id='s-1', channel='toast', preview=PREVIEW, at=_DEFAULT_TIME):
+        if at is _DEFAULT_TIME:
+            at = AT
         return self.runtime.qq.ingest([{'channel': channel, 'source_id': source_id,
                                         'payload': {'text': preview}, 'observed_at': at}])
 
@@ -363,7 +370,7 @@ class AllowTests(Harness):
 
 
 class RejectTests(Harness):
-    def assert_rejected(self, reason, tree=None, preview=PREVIEW, at=AT, **kwargs):
+    def assert_rejected(self, reason, tree=None, preview=PREVIEW, at=_DEFAULT_TIME, **kwargs):
         self.ingest(preview=preview, at=at)
         self.store.tree = tree if tree is not None else element_tree(**kwargs)
         result = self.bridge().tick()

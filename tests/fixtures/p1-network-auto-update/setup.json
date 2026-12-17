@@ -28,9 +28,9 @@
   },
   "scope": "staging_only",
   "payload": {
-    "bytes": 27061,
+    "bytes": 30058,
     "name": "network-auto.ps1",
-    "sha256": "BF87DC3FD34AD066D58CF54B8E9E7773F1BE3B9380F141869C09FAF3A10545F4"
+    "sha256": "58659236622F65021A9D0751F635991C9FBAC1FCF94CE4A5E4188D3C7A3150D2"
   },
   "target": {
     "installed_path": "C:\\Program Files\\ACMA\\transport\\network-auto.ps1",
