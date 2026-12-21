@@ -69,6 +69,10 @@ class SemanticPlanningEntryTests(unittest.TestCase):
 
         self.addCleanup(_stop)
         self.seen = []
+        # Initialize isolated stores before background workers start.
+        self.console.reflection.ensure_schema()
+
+    def start_prepared_console(self):
         self.console.start()
         self.assertTrue(self.wait(lambda: self.console.worker_ready, 20))
         self.assertTrue(self.wait(lambda: self.control.mode() == 'paused', 10))
@@ -134,6 +138,7 @@ class SemanticPlanningEntryTests(unittest.TestCase):
         self.seed_fact()
         task = self.console.submit('苏叶 的默认语言是什么')
         self.attach(task)
+        self.start_prepared_console()
         self.control.control('resume_requested')
         self.assertTrue(self.wait(lambda: bool(self.seen), 90), '模型未被调用')
         self.assertTrue(self.ready(task))
@@ -148,6 +153,7 @@ class SemanticPlanningEntryTests(unittest.TestCase):
         self.seed_fact()
         task = self.console.submit('苏叶 的默认语言是什么')
         self.attach(task)
+        self.start_prepared_console()
         self.control.control('resume_requested')
         self.assertTrue(self.wait(lambda: bool(self.seen), 90))
         self.assertTrue(self.ready(task))
@@ -160,10 +166,15 @@ class SemanticPlanningEntryTests(unittest.TestCase):
         semantic, assertion = self.seed_fact()
         task = self.console.submit('苏叶 的默认语言是什么')
         self.attach(task, pause=True)
+        self.start_prepared_console()
         self.control.control('resume_requested')
-        self.assertTrue(self.wait(lambda: any(VALUE in item for item in self.seen), 90),
-                        '首轮未注入事实')
         self.assertTrue(self.ready(task), '首轮未到终态：%r' % (self.history.task(task),))
+        with self.history.db() as db:
+            recalls = [row[0] for row in db.execute(
+                "SELECT data FROM events WHERE task_id=? AND kind='memory_recall' ORDER BY seq",
+                (task,))]
+        self.assertTrue(any(VALUE in item for item in self.seen),
+                        f'首轮未注入事实: calls={len(self.seen)}, recall={recalls!r}')
         from acma.memory_admin import MemoryAdmin
         MemoryAdmin(self.history, owner='owner', profile='default').hide(
             assertion['id'], 'semantic', reason='用户要求不再使用该事实')
