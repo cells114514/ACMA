@@ -202,6 +202,9 @@ class RealStartHarnessTests(unittest.TestCase):
         self.history.setting('legacy_import_disabled', value=True)
         self.control = Store(base / 'queue')
         self.console = service.Console(self.history, self.control)
+        # Initialize the isolated reflection stores before worker threads start.
+        # A paused controller alone does not establish reflection readiness.
+        self.console.reflection.ensure_schema()
         self.model = ScriptedModel(scripts={}, cursors={}, calls=[])
         self.console._model_for = lambda scope, config=None: self.model
         self.goal_a = self.console.submit('目标 A：读取可见页 A 的点。')
@@ -1128,6 +1131,16 @@ class RealStartHarnessTests(unittest.TestCase):
         goals = self.samg4_goals()
         self.assertLessEqual(len(goals[0]), 2000)
         self.assertLessEqual(len(goals[1]), 1700, '真实 WinForms 题面须留 2000 契约余量')
+        reflection = self.console.reflection
+        samples = []
+
+        def reflection_ready():
+            count = reflection.busy()
+            samples.append(count)
+            return count == 0
+
+        self.assertTrue(self.wait_for(reflection_ready, timeout=10),
+                        f'reflection not idle before arm: busy={samples!r}, last_error={reflection.last_error!r}')
         arm = self.console.arm_acceptance(goals, total_calls=total_calls, samg4_fixture=True)
         self.assertEqual(self.console.acceptance.status()['total_calls'], total_calls)
         a, b = arm['tasks'][0], arm['tasks'][1]
